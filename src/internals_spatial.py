@@ -40,6 +40,10 @@ def check_supported(net):
         reasons.append("CAN kernels")
     if getattr(net, "aux_tokens", "none") != "none":
         reasons.append("aux tokens")
+    if getattr(net, "register_ca_mode", "none") != "none":
+        reasons.append("register cross-attention")
+    if getattr(net, "register_lpu", "legacy") != "legacy":
+        reasons.append("register_lpu: skip")
     for block in net.blocks:
         mixer = block.mixer
         if mixer.feature_rope != "none":

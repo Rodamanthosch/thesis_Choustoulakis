@@ -402,6 +402,91 @@ against hand-written block loops (mean init, swaps, strip), strict loading
 across modes, grad checkpointing and both builders;
 `scripts/check_spatial_auxswap_cuda.py --mode swap|noswap` is the GPU check.
 
+## Register cross-attention (`register_ca_mode`, `spatial_mamba` only)
+
+The in-context class tokens are the **registers** R (`y_emb + slot`, created
+once at `in_context_start`, persistent, stripped after the last block); X are
+the patches.
+- **READ** = patches read registers: Q = X, K = V = R, X updated.
+- **WRITE** = registers read patches: Q = R, K = V = X, R updated.
+
+The module is `src/register_attention.py::RegisterCrossAttention`, which does not
+depend on the mixer. Its pieces:
+- separate pre-RMSNorms for the query and the source;
+- Q/K/V into width A, split into H heads (`head_dim = A / H`, validated);
+- per-head QK RMSNorm and `F.scaled_dot_product_attention`, unmasked, scale `head_dim^-½`;
+- an output projection A → D;
+- the residual **inside** `forward`: callers write `X = ca(X, R)`, never `X + ca(...)`.
+
+Q/K/V get xavier, and only the output projection is zeroed, after the model-wide
+init. There is no gate or LayerScale, so each CA starts as the identity. Every
+block and direction has its own weights. The CA Linears are built under
+`fork_rng` and initialised last, so every other weight equals the matched
+control's at the same seed.
+
+Per block from `in_context_start` (`JiTSpatialBlock._forward_registers`, tensors kept as `[R, X]`):
+
+| `register_ca_mode` | before the mixer (after LPU1) | mixer residual | after the mixer (before LPU2) |
+|---|---|---|---|
+| `read_scan_write` (A) | `X = ca_read(X, R)` | on **X only**: R is never scanned (L = H·W); `in_context_positions` is slot-order metadata | `R = ca_write(R, X)`, not built in the last block |
+| `read_scan` (B) | `X = ca_read(X, R)` | on `[R, X]`, registers interleaved at `in_context_positions` | — |
+| `write_scan` (C) | `R = ca_write(R, X)` | as B | — |
+| `none` + `register_lpu: skip` | — | as B | — (the matched no-CA control) |
+
+Rules shared by every mode on the register path:
+- LPU1 / LPU2 act on X only, and SASF on grid states only.
+- One shared SwiGLU per block runs on `[R, X]`, with its norm, adaLN and gate. The last block runs it on X only; that is output-identical, because its R is stripped.
+- `register_lpu: legacy` is the default and is the old path byte-for-byte: R gets the LPU centre tap.
+- Every CA mode requires `skip`. `skip` is also allowed with `lpu: none`.
+- Both `skip` and the CA modes need `in_context_len > 0`, `ffn: swiglu` and `norm: rmsnorm`.
+- `spatial_global` and the internals diagnostics assert these flags off.
+- Defaults: `register_ca_width` 256, `register_ca_heads` 4. They are read only when a mode is active.
+
+| Tiny-IN config under `configs/tiny_imagenet/` (M = 8 at (r, 0), start 4, A 256, H 4) | params | scan L (blocks 0–3 / 4–11) | CA calls |
+|---|---|---|---|
+| `jit-s2-spatial-nogate-incontext-m8-lpulegacy` (control, existing path) | 29,689,188 | 64 / 72 | 0 |
+| `jit-s2-spatial-nogate-incontext-m8-lpuskip` (matched control) | 29,689,188 | 64 / 72 | 0 |
+| `jit-s2-spatial-nogate-ca-read-scan-write-m8` (A) | 35,618,148 | 64 / 64 | 8 read + 7 write |
+| `jit-s2-spatial-nogate-ca-read-scan-m8` (B) | 32,851,300 | 64 / 72 | 8 read |
+| `jit-s2-spatial-nogate-ca-write-scan-m8` (C) | 32,851,300 | 64 / 72 | 8 write |
+
+One CA module has 395,264 params. Per call and image it costs
+`2(N+M)·D·A + 2·N·M·A` = 14,155,776 + 262,144 = 14,417,920 MACs; norms and
+softmax are elementwise and not counted. `src/flops_counter.py`'s SDPA hook
+counts `B·H·Nq·Nk·(d + dv)`, which gives the old `2·B·H·N²·d` for self-attention.
+
+**Checkpoint identity.** `src/utils.py::model_signature(cfg)` holds the
+constructor arguments, resolved against the class defaults and canonicalised,
+without `grad_checkpoint`. `run_experiment.py` stores it in every checkpoint,
+together with the resolved `run_config`. A resume refuses a mismatch; the
+override is `checkpoint.allow_arch_mismatch=true`. `evaluate.py` refuses one
+too; the override is `--allow_arch_mismatch`. Legacy checkpoints without a
+signature still load, with a note.
+
+Notebooks: `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-{ca-read-scan-write,ca-read-scan,ca-write-scan}-m8.ipynb`,
+`…-incontext-m8-control.ipynb` (`REGISTER_LPU` skip | legacy) and
+`…-ca-m8-complexity.ipynb`. How they handle the run:
+- each writes one `config_resolved.yaml` per run name (mode, M, width, heads,
+  LPU policy, seed, batch) and uses it for both training and evaluation;
+- a checkpoint is resumed only when its signature, seed, batch size and tensors
+  all match;
+- checkpoints without a signature are never picked automatically.
+
+`tests/test_spatial_register_ca_cpu.py` proves:
+- the defaults are bit-identical to `e7edb3f` (pinned; `REGISTER_CA_REFERENCE=<rev>` overrides), with strict loading both ways;
+- the module equals an explicit reference with Nq ≠ Ns, and a zero out_proj is the exact identity;
+- the init;
+- every mode against an unoptimised hand-written loop: `[R, X]` before the last block, X and the image after it;
+- the call order and the READ / WRITE direction;
+- the register lifecycle;
+- the scan lengths and the (r, 0) order, also for the ImageNet 16×16 / 32-register case;
+- the LPU bypass and SASF on the grid only;
+- builder parity and that the signature defaults equal `build_model`'s;
+- separated gradient tests (isolated module, then the whole model with the downstream paths opened);
+- the guards and the SDPA hook.
+
+`scripts/check_spatial_register_ca_cuda.py --config <yaml>` is the GPU check.
+
 ## CAN conditional kernels (`dwconv_can`, `sasf_can`, `spatial_mamba` only)
 
 After CAN (Cai et al., CVPR 2024, arXiv 2404.01143: `W + W_c(c)`, per sample
@@ -647,7 +732,10 @@ model and prove it in a CPU test under `tests/` (see
 a model flag is added (for `vmamba`, `spatial_mamba`, `vmamba_sasf`, `vmamba2` and `spatial_global` alike), or evaluation
 will silently build a different model than training did. `evaluate.py --can_zero`
 and `--can_freeze` (CAN eval ablations; `--can_freeze` is set inside the EMA swap)
-have no training counterpart. `scripts/profile_model.py` passes only `feature_rope`, `a_tie`, `bc_rope` and `scan_paths` through for vmamba (not `aux_tokens`) and no conditioning flags
+have no training counterpart. Both entry points check the checkpoint's
+`model_signature` (see the register cross-attention section), so a config that
+builds another architecture is refused instead of loading on matching shapes.
+`scripts/profile_model.py` passes only `feature_rope`, `a_tie`, `bc_rope` and `scan_paths` through for vmamba (not `aux_tokens`) and no conditioning flags
 at all, and does not build `spatial_mamba` or `spatial_global`; complexity numbers come from `evaluate.py::build_model` via
 `notebooks/tiny_imagenet/jit-s2-vmamba-tinyin-complexity.ipynb`.
 

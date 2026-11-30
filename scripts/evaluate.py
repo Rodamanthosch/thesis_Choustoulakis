@@ -61,6 +61,7 @@ from src.train import Denoiser
 from src.utils import (
     load_config, load_checkpoint, evaluate_fid_is, measure_throughput, CenterCropArr,
     uses_jit_fid, jit_fid_stats_path, ensure_jit_torch_fidelity, evaluate_fid_is_jit,
+    check_model_signature,
 )
 
 
@@ -151,6 +152,10 @@ def build_model(cfg):
             ssm_norm=m.get("ssm_norm", "none"),
             feature_rope=m.get("feature_rope", "none"),
             feature_rope_theta=m.get("feature_rope_theta", 10000.0),
+            register_ca_mode=m.get("register_ca_mode", "none"),
+            register_ca_width=m.get("register_ca_width", 256),
+            register_ca_heads=m.get("register_ca_heads", 4),
+            register_lpu=m.get("register_lpu", "legacy"),
         )
     elif arch == "vmamba2":
         from src.models.vmamba2 import JiTVMamba2
@@ -213,6 +218,8 @@ def build_model(cfg):
             ssm_norm=m.get("ssm_norm", "none"),
             feature_rope=m.get("feature_rope", "none"),
             sasf_state_kernels=m.get("sasf_state_kernels", "shared"),
+            register_ca_mode=m.get("register_ca_mode", "none"),
+            register_lpu=m.get("register_lpu", "legacy"),
         )
     else:
         raise ValueError(f"Unknown model: {arch}. Choose jit | vim | vmamba | spatial_mamba | vmamba2 | vmamba_sasf | spatial_global")
@@ -284,6 +291,9 @@ def main():
                              "with the same --seed / --batch_size / --n_samples (e.g. plain vs "
                              "--can_freeze) draw the same noise for every index: their grids "
                              "compare image for image.")
+    parser.add_argument("--allow_arch_mismatch", action="store_true",
+                        help="Load a checkpoint whose stored model_signature differs from "
+                             "the config's architecture (refused by default).")
     args = parser.parse_args()
     assert not (args.can_zero and args.can_freeze), "--can_zero and --can_freeze are exclusive"
     args.can_freeze_sites = sorted(set(args.can_freeze_sites))
@@ -359,7 +369,12 @@ def main():
         cfg_scale=c_cfg["cfg_scale"], cfg_interval=tuple(c_cfg["cfg_interval"]),
     )
     denoiser.init_ema()
-    load_checkpoint(args.checkpoint, denoiser, map_location=device)
+    payload = load_checkpoint(args.checkpoint, denoiser, map_location=device)
+    # The checkpoint's stored architecture must be the config's (shapes alone
+    # cannot tell e.g. register_ca_mode or scan positions apart).
+    check_model_signature(payload, cfg, allow_mismatch=args.allow_arch_mismatch,
+                          what=f"checkpoint {args.checkpoint}")
+    del payload
     print(f"✅ Checkpoint loaded\n")
     if args.can_zero:   # a module flag, not a weight: survives the EMA swap
         assert hasattr(net, "set_can_zero"), "--can_zero needs a spatial_mamba CAN model"

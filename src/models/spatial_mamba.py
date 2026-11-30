@@ -35,7 +35,9 @@ one (see JiTSpatialMamba). Off by default and then byte-for-byte the baseline
 auxiliary patch swapping (aux_tokens: two mean-initialised tokens at the head
 and tail of the scan, swapped between blocks; tests/test_spatial_auxswap_cpu.py),
 and CAN-style conditional kernels for the mixer DWConv and SASF (dwconv_can /
-sasf_can, our adaptation of Cai et al., CVPR 2024; tests/test_spatial_can_cpu.py).
+sasf_can, our adaptation of Cai et al., CVPR 2024; tests/test_spatial_can_cpu.py),
+and register <-> patch cross-attention around the mixer (register_ca_mode /
+register_lpu, src/register_attention.py; tests/test_spatial_register_ca_cpu.py).
 State-init, SSC and adaln_cond
 are not ported; src/models/vmamba.py is untouched. The block/model scaffold
 mirrors JiTVMamba line for line (proven by tests/test_spatial_mamba_cpu.py
@@ -58,11 +60,16 @@ from src.primitives import (
 )
 from src.feature_rope import apply_feature_rope, validate_feature_rope
 from src.models.vmamba import FFN_CLASSES
+from src.register_attention import RegisterCrossAttention, validate_ca_shape
 
 LPU_MODES = ("none", "zero", "paper")
 STATE_KERNEL_MODES = ("shared", "per_state")   # SASF kernels at d_state > 1
 SPATIAL_SSM_NORMS = ("none", "dt")             # Jamba's dt_r norm; B/C not ported
 AUX_TOKEN_MODES = ("none", "swap", "noswap")   # SF-Mamba aux tokens (+ no-swap control)
+# Register <-> patch cross-attention (see JiTSpatialMamba): READ = patches read
+# registers, WRITE = registers read patches.
+REGISTER_CA_MODES = ("none", "read_scan_write", "read_scan", "write_scan")
+REGISTER_LPU_MODES = ("legacy", "skip")        # legacy: LPU centre tap on registers
 
 
 # ── CAN-style conditional kernels (dwconv_can / sasf_can) ────────────────────
@@ -495,13 +502,25 @@ class JiTSpatialBlock(nn.Module):
       "paper" -> LPU with PyTorch's default conv init (official code)
     In-context tokens (in front of the grid) have no grid cell: the LPU, like
     the conv FFNs, gives them only the kernel's centre tap.
+
+    Register path (register_path=True; JiTSpatialMamba's register_ca_mode /
+    register_lpu "skip", blocks from in_context_start on). x = [R, X] with the
+    P registers R in front of the H*W patches X; see _forward_registers.
+    register_ca picks the cross-attention of this block:
+      "none"            no CA (the register_lpu "skip" control)
+      "read_scan_write" ca_read before the mixer, ca_write after it (unless
+                        is_last); the mixer sees X only
+      "read_scan"       ca_read before the mixer; mixer on [R, X]
+      "write_scan"      ca_write before the mixer; mixer on [R, X]
     """
     def __init__(self, hidden_size, num_heads=None, mlp_ratio=4.0,
                  d_state=1, d_conv=3, expand=1, gate=True,
                  sasf_dilations=(1, 3, 5), lpu="none", sasf_state_kernels="shared",
                  grad_checkpoint=False, in_context_positions=(), token_conv=False,
                  attn_drop=0.0, proj_drop=0.0, ffn="swiglu", ssm_norm="none",
-                 feature_rope="none", feature_rope_theta=10000.0):
+                 feature_rope="none", feature_rope_theta=10000.0,
+                 register_path=False, register_ca="none", is_last=False,
+                 register_ca_width=256, register_ca_heads=4):
         super().__init__()
         # num_heads kept for signature parity with attention baseline; unused.
         self.norm1 = RMSNorm(hidden_size, eps=1e-6)
@@ -532,14 +551,97 @@ class JiTSpatialBlock(nn.Module):
             self.cpe2 = nn.Conv2d(hidden_size, hidden_size, 3, padding=1,
                                   groups=hidden_size)
 
+        # Register path + cross-attention (off by default: no attribute below
+        # is a parameter, so the state_dict is the legacy block's).
+        assert register_ca in REGISTER_CA_MODES, register_ca
+        assert register_path or register_ca == "none", \
+            "register cross-attention needs the register path"
+        assert not register_path or ffn == "swiglu", \
+            "the register path supports ffn: swiglu only"
+        self.register_path = bool(register_path)
+        self.register_ca = register_ca
+        self.is_last = bool(is_last)
+        # Built under fork_rng: constructing the CA Linears draws no random
+        # numbers, so every other weight equals the no-CA model's at the same
+        # seed (the CA weights are initialised by JiTSpatialMamba.initialize_weights).
+        with torch.random.fork_rng(devices=[]):
+            if register_ca in ("read_scan_write", "read_scan"):
+                self.ca_read = RegisterCrossAttention(
+                    hidden_size, register_ca_width, register_ca_heads)
+            if register_ca == "write_scan" or (register_ca == "read_scan_write" and not is_last):
+                # read_scan_write: the last block's post-write could only change
+                # registers that are stripped right after it -> not built.
+                self.ca_write = RegisterCrossAttention(
+                    hidden_size, register_ca_width, register_ca_heads)
+
     @staticmethod
     def _grid_conv(conv, x, H, W):
         """Depthwise conv over the token grid of x: (B, P + H*W, D) -> same
         shape; the P leading in-context tokens see only the centre tap."""
         return _dwconv_tokens(conv, x, H, W)
 
+    def _mix(self, u, H, W, can):
+        if self.grad_checkpoint and torch.is_grad_enabled():
+            return torch.utils.checkpoint.checkpoint(self.mixer, u, H, W, can,
+                                                     use_reentrant=False)
+        return self.mixer(u, H, W, can)
+
+    def _forward_registers(self, x, c, H, W, can=None):
+        """x = [R, X]: P registers in front of the H*W patches -> same layout.
+
+          LPU1 (patches only)
+          pre-mixer CA      read_scan_write / read_scan: X <- ca_read(X, R)
+                            write_scan:                  R <- ca_write(R, X)
+          mixer residual    read_scan_write: on X only (scan length H*W)
+                            otherwise: on [R, X], registers interleaved in the
+                            scan as the legacy in-context tokens
+          post-mixer CA     read_scan_write, not the last block: R <- ca_write(R, X)
+          LPU2 (patches only)
+          FFN residual      one shared SwiGLU, tokenwise on [R, X]; the last
+                            block skips R (stripped right after it)
+
+        The CA residual is inside the module (X = ca(X, R), never X + ca(...)).
+        The last block's R comes out without its dead updates; its X, and so
+        the image, is the unoptimised computation's exactly.
+        """
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
+            self.adaLN_modulation(c).chunk(6, dim=-1)
+        P = x.shape[1] - H * W
+        assert P > 0, "register path got no registers (%d tokens, %dx%d grid)" % (
+            x.shape[1], H, W)
+        R, X = x[:, :P], x[:, P:]
+        if self.lpu != "none":                       # registers bypass both LPUs
+            X = X + self._grid_conv(self.cpe1, X, H, W)
+        mode = self.register_ca
+        if mode in ("read_scan_write", "read_scan"):
+            X = self.ca_read(X, R)                   # READ: patches read registers
+        elif mode == "write_scan":
+            R = self.ca_write(R, X)                  # WRITE: registers read patches
+        if mode == "read_scan_write":
+            # Registers never enter the scan and have no mixer branch.
+            mix = self._mix(modulate(self.norm1(X), shift_msa, scale_msa), H, W, can)
+            X = X + gate_msa.unsqueeze(1) * mix
+            if not self.is_last:
+                R = self.ca_write(R, X)              # post-write on the updated patches
+        else:
+            xx = torch.cat([R, X], dim=1)
+            mix = self._mix(modulate(self.norm1(xx), shift_msa, scale_msa), H, W, can)
+            xx = xx + gate_msa.unsqueeze(1) * mix
+            R, X = xx[:, :P], xx[:, P:]
+        if self.lpu != "none":
+            X = X + self._grid_conv(self.cpe2, X, H, W)
+        if self.is_last:                             # FFN on the patches only
+            h = self.mlp(modulate(self.norm2(X), shift_mlp, scale_mlp))
+            X = X + gate_mlp.unsqueeze(1) * h
+            return torch.cat([R, X], dim=1)
+        xx = torch.cat([R, X], dim=1)
+        h = self.mlp(modulate(self.norm2(xx), shift_mlp, scale_mlp))
+        return xx + gate_mlp.unsqueeze(1) * h
+
     def forward(self, x, c, H, W, can=None):
         """can: the model's shared CAN kernel deltas (dk_dw, dk_sasf) or None."""
+        if self.register_path:
+            return self._forward_registers(x, c, H, W, can)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
             self.adaLN_modulation(c).chunk(6, dim=-1)
         if self.lpu != "none":
@@ -606,6 +708,27 @@ class JiTSpatialMamba(nn.Module):
     site's dK on the same weights (eval ablation): that site then runs the
     static code path exactly. Only with the plain setup: no tokens, d_state 1,
     no feature RoPE / ssm_norm / Derf / conv FFN (asserted).
+
+    Register <-> patch cross-attention (register_ca_mode; src/register_attention.py).
+    The in-context class tokens are the registers R ([y_emb + slot], created
+    ONCE at in_context_start, persistent and updated by every later block,
+    stripped after the last); X are the patches. READ = patches read registers
+    (Q = X, K = V = R, X updated), WRITE = registers read patches (Q = R,
+    K = V = X, R updated). Per block from in_context_start (JiTSpatialBlock.
+    _forward_registers): LPU1 on X -> pre-mixer CA -> mixer residual ->
+    [post-write] -> LPU2 on X -> the shared SwiGLU on [R, X]:
+      "read_scan_write"  X <- ca_read(X, R); mixer on X ONLY (registers never
+                         scanned, no register mixer branch); R <- ca_write(R, X)
+                         except in the last block (not built)
+      "read_scan"        X <- ca_read(X, R); mixer on [R, X], registers
+                         interleaved in the scan at in_context_positions
+      "write_scan"       R <- ca_write(R, X); mixer on [R, X] as read_scan
+    Every active block has its own read / write modules; Q/K/V xavier, output
+    projection zero (identity residual, no gate). register_lpu "skip" makes the
+    registers bypass both LPUs (required by the CA modes; with mode "none" it
+    is the matched no-CA control). The register path also skips the last
+    block's FFN on R (dead: stripped right after), output-identical. Defaults
+    ("none", "legacy") are the previous model byte-for-byte.
     """
     def __init__(
         self,
@@ -667,9 +790,43 @@ class JiTSpatialMamba(nn.Module):
         #   shared generator per site -> K_l + G(c) in every block
         dwconv_can: bool = False,
         sasf_can: bool = False,
+        # Register <-> patch cross-attention (off by default; see the class
+        # docstring). "none" + register_lpu "legacy" is the model above,
+        # byte-for-byte.
+        register_ca_mode: str = "none",
+        register_ca_width: int = 256,
+        register_ca_heads: int = 4,
+        #   "legacy" -> registers get the LPUs' centre tap (in-context tokens as
+        #   before) | "skip" -> registers bypass both LPUs (required by the CA modes)
+        register_lpu: str = "legacy",
     ):
         super().__init__()
         validate_feature_rope(feature_rope, feature_rope_theta, int(expand * hidden_size))
+        assert register_ca_mode in REGISTER_CA_MODES, (
+            "Unknown register_ca_mode=%r (use %s)"
+            % (register_ca_mode, " | ".join(REGISTER_CA_MODES)))
+        assert register_lpu in REGISTER_LPU_MODES, (
+            "Unknown register_lpu=%r (use %s)"
+            % (register_lpu, " | ".join(REGISTER_LPU_MODES)))
+        self.register_ca_mode = register_ca_mode
+        self.register_lpu = register_lpu
+        self.register_ca_width = int(register_ca_width)
+        self.register_ca_heads = int(register_ca_heads)
+        register_path = register_ca_mode != "none" or register_lpu == "skip"
+        if register_path:
+            what = ("register_ca_mode=%s" % register_ca_mode if register_ca_mode != "none"
+                    else "register_lpu=skip")
+            assert in_context_len > 0, (
+                "%s needs registers: set in_context_len > 0" % what)
+            assert ffn == "swiglu", (
+                "%s supports ffn: swiglu only (one tokenwise FFN shared by "
+                "registers and patches); got %r" % (what, ffn))
+            assert norm == "rmsnorm", "%s is untested with norm: %s" % (what, norm)
+        if register_ca_mode != "none":
+            assert register_lpu == "skip", (
+                "register_ca_mode=%s requires register_lpu: skip (registers bypass "
+                "both LPUs)" % register_ca_mode)
+            validate_ca_shape(register_ca_width, register_ca_heads)
         self.dwconv_can, self.sasf_can = bool(dwconv_can), bool(sasf_can)
         if self.dwconv_can or self.sasf_can:
             for bad, why in ((in_context_len > 0, "in-context class tokens"),
@@ -783,6 +940,12 @@ class JiTSpatialMamba(nn.Module):
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, hidden_size),
                                        requires_grad=False)
 
+        # read_scan_write: the registers never enter the scan, so every mixer
+        # is built without scan positions (scan length H*W in every block);
+        # in_context_positions then only fixes the slot order (sorted cells),
+        # it places nothing.
+        mixer_positions = () if register_ca_mode == "read_scan_write" else flat_positions
+
         # Blocks; middle-half dropout slot (as JiTVMamba)
         lo, hi = depth // 4, depth // 4 * 3
         self.blocks = nn.ModuleList([
@@ -791,12 +954,16 @@ class JiTSpatialMamba(nn.Module):
                 d_state=d_state, d_conv=d_conv, expand=expand, gate=gate,
                 sasf_dilations=sasf_dilations, lpu=lpu,
                 sasf_state_kernels=sasf_state_kernels, grad_checkpoint=grad_checkpoint,
-                in_context_positions=flat_positions,
+                in_context_positions=mixer_positions,
                 token_conv=aux_tokens != "none",
                 attn_drop=attn_drop if (lo <= i < hi) else 0.0,
                 proj_drop=proj_drop if (lo <= i < hi) else 0.0,
                 ffn=ffn, ssm_norm=ssm_norm,
                 feature_rope=feature_rope, feature_rope_theta=feature_rope_theta,
+                **({} if not register_path or i < in_context_start else dict(
+                    register_path=True, register_ca=register_ca_mode,
+                    is_last=i == depth - 1, register_ca_width=register_ca_width,
+                    register_ca_heads=register_ca_heads)),
             )
             for i in range(depth)
         ])
@@ -817,8 +984,13 @@ class JiTSpatialMamba(nn.Module):
             convert_rmsnorm_to_derf(self, derf_alpha_init)
 
     def initialize_weights(self):
+        # Register cross-attention Linears are initialised last (below), so the
+        # xavier draws of every other Linear are the no-CA model's.
+        ca_modules = [m for m in self.modules() if isinstance(m, RegisterCrossAttention)]
+        ca_linears = {id(lin) for m in ca_modules for lin in m.linears()}
+
         def _basic_init(m):
-            if isinstance(m, nn.Linear):
+            if isinstance(m, nn.Linear) and id(m) not in ca_linears:
                 nn.init.xavier_uniform_(m.weight)
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
@@ -869,6 +1041,13 @@ class JiTSpatialMamba(nn.Module):
         # Zero output
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
+
+        # Register cross-attention, AFTER everything above: Q/K/V/O get the
+        # repository's Linear init (xavier_uniform, zero bias), then ONLY the
+        # output projection is zeroed, so each CA residual starts as the
+        # identity without a gate. Norm gains stay 1.
+        for m in ca_modules:
+            m.reset_parameters_()
 
     def set_can_zero(self, dwconv: bool = False, sasf: bool = False):
         """Eval ablation: drop dK at a site (static path) on the same weights."""

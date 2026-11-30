@@ -20,6 +20,10 @@ Usage:
     python scripts/run_experiment.py --config configs/cifar10/jit-s-baseline.yaml \\
         checkpoint.resume_from=experiments/cifar10/jit-s-baseline/checkpoint-last.pt
 
+    Checkpoints carry model_signature (src/utils.py): a resume whose config
+    builds a different architecture is refused (checkpoint.allow_arch_mismatch=true
+    overrides); checkpoints saved before the signature existed still resume.
+
 PATCHES:
   BUG #4   — autocast dtype is bf16 (matches LTH14/JiT engine_jit.py)
              and GradScaler is removed (bf16 doesn't need it).
@@ -73,7 +77,7 @@ from src.train import Denoiser
 from src.utils import (
     load_config, save_checkpoint, load_checkpoint,
     paper_peak_lr, make_lr_fn, MetricLogger, CenterCropArr, add_weight_decay,
-    gather_rng_states, restore_rng_states,
+    gather_rng_states, restore_rng_states, model_signature, check_model_signature,
 )
 
 
@@ -211,6 +215,10 @@ def build_model(cfg):
             ssm_norm=m.get("ssm_norm", "none"),
             feature_rope=m.get("feature_rope", "none"),
             feature_rope_theta=m.get("feature_rope_theta", 10000.0),
+            register_ca_mode=m.get("register_ca_mode", "none"),
+            register_ca_width=m.get("register_ca_width", 256),
+            register_ca_heads=m.get("register_ca_heads", 4),
+            register_lpu=m.get("register_lpu", "legacy"),
         )
     elif arch == "vmamba2":
         from src.models.vmamba2 import JiTVMamba2
@@ -273,6 +281,8 @@ def build_model(cfg):
             ssm_norm=m.get("ssm_norm", "none"),
             feature_rope=m.get("feature_rope", "none"),
             sasf_state_kernels=m.get("sasf_state_kernels", "shared"),
+            register_ca_mode=m.get("register_ca_mode", "none"),
+            register_lpu=m.get("register_lpu", "legacy"),
         )
     else:
         raise ValueError(f"Unknown model: {arch}. Choose jit | vim | vmamba | spatial_mamba | vmamba2 | vmamba_sasf | spatial_global")
@@ -344,6 +354,9 @@ def main():
     net = build_model(cfg).to(device)
     if main_proc:
         print(f"Parameters: {sum(p.numel() for p in net.parameters())/1e6:.2f} M")
+    # Canonical architecture, stored in every checkpoint and checked on resume
+    # (state_dict shapes alone cannot tell e.g. register_ca_mode apart).
+    arch_sig = model_signature(cfg)
 
     peak_lr = paper_peak_lr(t_cfg["batch_size"], t_cfg["blr"])
 
@@ -420,6 +433,11 @@ def main():
               f"otherwise check the path before checkpoint-last.pt is overwritten.\n")
     if resume and os.path.exists(resume):
         payload     = load_checkpoint(resume, denoiser, optimizer=optimizer, map_location=device)
+        allow = ck_cfg.get("allow_arch_mismatch", False)
+        if isinstance(allow, str):
+            allow = allow.lower() in ("true", "1", "yes")
+        check_model_signature(payload, cfg, allow_mismatch=bool(allow),
+                              what=f"resume checkpoint {resume}")
         start_epoch = payload["epoch"] + 1
         global_step = payload["global_step"]
         losses      = payload["losses"]
@@ -511,7 +529,8 @@ def main():
             logger.log(epoch, loss=avg, lr=optimizer.param_groups[0]["lr"])
             logger.save(f"{out_dir}/metrics.json", quiet=True)   # every epoch
             msg = f"Epoch {epoch:3d}/{t_cfg['epochs']} | v-loss {avg:.4f}"
-            ckpt = dict(rng_states=rng_states, metrics=logger.history)
+            ckpt = dict(rng_states=rng_states, metrics=logger.history,
+                        model_signature=arch_sig, run_config=cfg)
 
             if epoch % ck_cfg["save_last_freq"] == 0 or epoch == t_cfg["epochs"]:
                 save_checkpoint(f"{out_dir}/checkpoint-last.pt",

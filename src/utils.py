@@ -93,8 +93,94 @@ def _load_ema_from_state_dict(denoiser, state_dict, which):
             ema[i].copy_(tensor.to(device))
 
 
+# ── Architecture signature (resume / evaluation identity) ────────────────────
+#
+# Tensor names and shapes do not identify a model: e.g. the register
+# cross-attention modes or the in-context scan positions can give identical
+# state_dict shapes. A checkpoint therefore carries a canonical signature of
+# the constructor arguments, resolved against the model class's defaults, so
+# a config that omits a key and one that writes its default value agree.
+
+MODEL_CLASSES = {
+    "jit": ("src.models.jit", "JiT"),
+    "vim": ("src.models.vim", "JiTViM"),
+    "vmamba": ("src.models.vmamba", "JiTVMamba"),
+    "spatial_mamba": ("src.models.spatial_mamba", "JiTSpatialMamba"),
+    "vmamba2": ("src.models.vmamba2", "JiTVMamba2"),
+    "vmamba_sasf": ("src.models.vmamba_sasf", "JiTVMambaSASF"),
+    "spatial_global": ("src.models.spatial_global", "JiTSpatialGlobal"),
+}
+# Constructor arguments that change memory / speed but not the function.
+NON_ARCH_KEYS = frozenset({"grad_checkpoint"})
+
+
+def _canonical(v):
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return v
+    if isinstance(v, (int, float)):
+        f = float(v)
+        return int(f) if f.is_integer() else f
+    if isinstance(v, (list, tuple)):
+        return [_canonical(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _canonical(x) for k, x in sorted(v.items())}
+    return repr(v)
+
+
+def model_signature(cfg):
+    """Canonical architecture of cfg: {"model": experiment.model, <every
+    constructor argument>: value}, each argument taken from cfg["model"] when
+    present and from the class's default otherwise; tuples / lists / numbers
+    normalised; non-architectural keys (grad_checkpoint) dropped. Keys of
+    cfg["model"] that are not constructor arguments are ignored."""
+    import importlib, inspect
+    arch = cfg["experiment"]["model"]
+    m = dict(cfg["model"])
+    mod_name, cls_name = MODEL_CLASSES[arch]
+    cls = getattr(importlib.import_module(mod_name), cls_name)
+    sig = {"model": arch}
+    for name, p in inspect.signature(cls.__init__).parameters.items():
+        if name == "self" or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) or name in NON_ARCH_KEYS:
+            continue
+        if name in m:
+            sig[name] = _canonical(m[name])
+        elif p.default is not inspect.Parameter.empty:
+            sig[name] = _canonical(p.default)
+        else:
+            raise KeyError(f"config model section lacks required argument {name!r} of {cls_name}")
+    return sig
+
+
+def signature_diff(a, b):
+    """{key: (a value, b value)} for every key on which a and b differ."""
+    return {k: (a.get(k, "<missing>"), b.get(k, "<missing>"))
+            for k in sorted(set(a) | set(b)) if a.get(k, "<missing>") != b.get(k, "<missing>")}
+
+
+def check_model_signature(payload, cfg, allow_mismatch=False, what="checkpoint"):
+    """Compare payload["model_signature"] with cfg's. Returns True on a match,
+    None for a legacy checkpoint without a signature (loads, with a warning),
+    and raises ValueError on a mismatch unless allow_mismatch (then warns and
+    returns False)."""
+    saved = payload.get("model_signature")
+    if saved is None:
+        print(f"  NOTE: {what} has no model_signature (saved before architecture "
+              f"metadata existed); loading it on tensor names / shapes only.")
+        return None
+    diff = signature_diff(saved, model_signature(cfg))
+    if not diff:
+        return True
+    lines = "\n".join(f"    {k}: {what} {sv!r} != config {cv!r}" for k, (sv, cv) in diff.items())
+    msg = f"{what} was trained with a different architecture:\n{lines}"
+    if allow_mismatch:
+        print("  WARNING: " + msg)
+        return False
+    raise ValueError(msg + "\n  (refusing to load; pass the allow-mismatch override "
+                           "only if this is intended)")
+
+
 def save_checkpoint(path, epoch, global_step, denoiser, optimizer, losses, best_loss,
-                    rng_states=None, metrics=None):
+                    rng_states=None, metrics=None, model_signature=None, run_config=None):
     """rng_states: one get_rng_states() per rank, taken at the epoch boundary,
     so a resume continues the random stream (data order, flips, t, noise,
     label drops) instead of restarting it. metrics: the MetricLogger history.
@@ -115,6 +201,10 @@ def save_checkpoint(path, epoch, global_step, denoiser, optimizer, losses, best_
         payload["rng"] = rng_states
     if metrics is not None:
         payload["metrics"] = list(metrics)
+    if model_signature is not None:     # see model_signature(): the architecture
+        payload["model_signature"] = model_signature
+    if run_config is not None:          # the full resolved config (seed, batch, ...)
+        payload["run_config"] = run_config
     tmp = path + ".tmp"
     torch.save(payload, tmp)
     os.replace(tmp, path)

@@ -227,6 +227,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         ssm_norm="none",
         feature_rope="none",
         sasf_state_kernels="shared",
+        register_ca_mode="none",
+        register_lpu="legacy",
     ):
         off = {
             "in_context_len": (in_context_len, 0),
@@ -238,6 +240,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             "ssm_norm": (ssm_norm, "none"),
             "feature_rope": (feature_rope, "none"),
             "sasf_state_kernels": (sasf_state_kernels, "shared"),
+            "register_ca_mode": (register_ca_mode, "none"),
+            "register_lpu": (register_lpu, "legacy"),
         }
         for key, (value, default) in off.items():
             assert value == default, (

@@ -140,26 +140,36 @@ def _sdpa_flop_jit(inputs, outputs) -> int:
 
     F.scaled_dot_product_attention(q, k, v, ...) computes:
         attn = softmax(QK^T / sqrt(d)) @ V
-    where q,k,v have shape (B, H, N, head_dim).
+    where q: (B, H, Nq, d), k: (B, H, Nk, d), v: (B, H, Nk, dv) -- Nq != Nk
+    for cross-attention (src/register_attention.py).
 
     MACs (matmuls only):
-        QK^T: B * H * N * head_dim * N      MACs
-        @V:   B * H * N * N      * head_dim MACs
-        total = 2 * B * H * N * N * head_dim
+        QK^T: B * H * Nq * Nk * d   MACs
+        @V:   B * H * Nq * Nk * dv  MACs
+        total = B*H*Nq*Nk*(d + dv)  = 2 * B * H * Nq * Nk * d  when dv == d
+    Self-attention (Nq == Nk == N, dv == d) gives the previous 2*B*H*N*N*d.
+    (B, N, d) inputs count as one head. An unreadable shape warns and counts 0.
     """
     try:
-        q_shape = inputs[0].type().sizes()
-        # Support both (B, H, N, d) and (B, N, d) shapes:
-        if len(q_shape) == 4:
-            B, H, N, d = q_shape
-        elif len(q_shape) == 3:
-            B, N, d = q_shape
-            H = 1
-        else:
-            return 0
-        return 2 * B * H * N * N * d
-    except Exception:
+        q_shape = list(inputs[0].type().sizes())
+        k_shape = list(inputs[1].type().sizes())
+        v_shape = list(inputs[2].type().sizes())
+    except Exception as e:
+        warnings.warn(f"sdpa_flop_jit: failed to read q/k/v shapes ({e}); returning 0.")
         return 0
+    if not (len(q_shape) == len(k_shape) == len(v_shape) and len(q_shape) in (3, 4)):
+        warnings.warn(f"sdpa_flop_jit: unsupported shapes q{q_shape} k{k_shape} v{v_shape}; returning 0.")
+        return 0
+    *lead_q, Nq, d = q_shape
+    *lead_k, Nk, dk = k_shape
+    *_, Nv, dv = v_shape
+    if dk != d or Nv != Nk:
+        warnings.warn(f"sdpa_flop_jit: inconsistent q{q_shape} k{k_shape} v{v_shape}; returning 0.")
+        return 0
+    batch_heads = 1
+    for s in lead_q:          # (B, H) or (B,): broadcasting of k/v over q's batch-heads
+        batch_heads *= s
+    return batch_heads * Nq * Nk * (d + dv)
 
 
 # All known JIT op names for the SSM scan, across mamba_ssm versions and VMamba's fork.
@@ -443,6 +453,9 @@ def print_report(
         print(f"    Causal conv1d MACs        : {conv1d_total/1e9:>9.4f} G  ({100*conv1d_total/m:.1f}%)")
         print(f"    Linear (projections) MACs : {linear_total/1e9:>9.4f} G  ({100*linear_total/m:.1f}%)")
         print(f"    Conv (patch embed) MACs   : {conv_total/1e9:>9.4f} G  ({100*conv_total/m:.1f}%)")
+        if sdpa_total > 0:   # e.g. register cross-attention next to the scan
+            print(f"    Attention matmul MACs     : {sdpa_total/1e9:>9.4f} G  ({100*sdpa_total/m:.1f}%)"
+                  f"  [2·B·H·Nq·Nk·d]")
         print()
         print(f"    🟢 SSM scan formula: 9·B·L·D·N (+ B·D·L)")
         print(f"       (Albert Gu's formula, ported verbatim from MzeroMiko/VMamba)")
@@ -453,7 +466,7 @@ def print_report(
         print(f"    Linear MACs (incl. QKV)   : {linear_total/1e9:>9.4f} G  ({100*linear_total/m:.1f}%)")
         print(f"    Conv (patch embed) MACs   : {conv_total/1e9:>9.4f} G  ({100*conv_total/m:.1f}%)")
         print()
-        print(f"    🟢 Attention formula: 2·B·H·N²·d (QK^T + attn·V matmuls)")
+        print(f"    🟢 Attention formula: 2·B·H·Nq·Nk·d (QK^T + attn·V matmuls; Nq = Nk for self-attention)")
         print(f"       explicit matmuls: counted by fvcore; fused SDPA: custom hook")
     else:
         print(f"    Architecture: unknown / mixed")

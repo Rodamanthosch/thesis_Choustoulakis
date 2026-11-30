@@ -640,6 +640,7 @@ exact because of the anchored recurrence:
 | `global_len` | default 8 | M tokens; `0` builds `JiTSpatialMamba`'s baseline exactly |
 | `global_start` | default 4 | block the tokens join at, `[0, depth)` |
 | `global_readback` | `true` (default) \| `false` | `false` = write only: no G, no `alpha_ex`, tokens read S only |
+| `global_source` | `tokens` (default) \| `linear` | `linear`: no tokens, per-block offset `s_l = W_l SiLU(c)` (see below); needs `global_len: 0`, `global_readback: false` |
 | `d_state`, `gate`, `sasf_dilations`, `lpu`, `grad_checkpoint`, `ffn`, `norm` | as `spatial_mamba` | `d_state` must be 1 |
 
 **Reused vs new.**
@@ -708,17 +709,100 @@ resume only from paths containing that tag (`spatial-global-…`).
 - counts and no decay, no dead parameters, strict loading, guards, grad
   checkpointing and both `build_model`s.
 
-`scripts/check_spatial_global_cuda.py --config full|writeonly` is the
+`scripts/check_spatial_global_cuda.py --config full|writeonly|offset-linear` is the
 GPU check: kernel vs ref, bf16, it/s, peak memory and fvcore ΔMACs (within 2 %)
 vs the no-gate and in-context class3 runs. `scripts/measure_spatial_global.py`
-is the diagnostic, per block over t and class:
+is the diagnostic, per block over t and class (for the linear source S is
+s_l, and `‖G‖/‖S‖` / `tok_read` are NaN):
 - `‖C·SASF(α_xe S)‖/‖C·SASF(x)‖`;
 - `‖G‖/‖S‖`, `‖S‖`;
 - the class and time fractions of the mean S.
 
+- `tok_read = ‖(α_ee S + α_ex G)·C^e‖/‖D u^e‖` over the token rows (blocks
+  start … depth−2; NaN in the last block).
+
 It uses training images, the only labelled split. `src/internals.py` /
 `scripts/measure_internals.py` are not ported: the model reports
 `in_context_len == M`, but its tokens are not in the scan.
+
+**Measured, M = 8.** Write-only and full both reach FID 91.07 (no-gate 93.95),
+with `alpha_ee` / `alpha_ex` at exactly 1.000 and `alpha_xe` at 1.000–1.005 in
+both runs. The token reads are inert: each block's S_l acts as a state offset
+that depends on (t, y) only. The two additions below test that.
+
+### Linear offset control (`global_source: linear`)
+
+There are no condition tokens: no slots, no insertion, no strip, and the scan
+length is H·W in every block.
+- **Offset.** Blocks `start … depth−1` get `SpatialOffsetSSM(StructureAwareSSM)`,
+  `h = SASF(x + s_l)`, `y = C·h + D·u`, with `s_l = W_l SiLU(c)`, `c = t_emb + y_emb`
+  (the adaLN vector).
+  - `W_l` is `offset_proj.{k}.weight` (d_inner, D): spatial_mamba's
+    `CANGenerator` reused, a raw zero Parameter (no RNG, no xavier), no bias,
+    fp32 with autocast off.
+  - It is computed at the model level (`_anchor_sources`) and reaches the mixer
+    through `JiTSpatialBlock`'s `can` slot, which CAN (asserted off) leaves free.
+- **Init.** Built under `fork_rng`, so the shared weights and RNG state equal
+  the no-gate `JiTSpatialMamba`'s at the same seed. At zero-init it computes
+  that model's function exactly. There are no gains.
+- **Guards.** `global_len: 0` and `global_readback: false` are asserted.
+- **Cost.** Params 29,686,116 + 8·384·384 = **30,865,764**; ΔMACs +1,179,648
+  (the 8 linears; the add is elementwise).
+- **Dtypes.** A, D and the delta bias are taken in `promote_types` (so a float64
+  `SpatialOffsetSSM` differs from `StructureAwareSSM`'s `.float()` path; fp32 /
+  bf16 are identical).
+
+| Tiny-IN config | params | notebook (tag) |
+|---|---|---|
+| `jit-s2-spatial-nogate-offset-linear` | 30,865,764 | `…-tinyin-nogate-offset-linear.ipynb` (`spatial-offset-linear`) |
+
+### Freeze ablation (`set_global_freeze`, `evaluate.py --global_freeze all|class|time`)
+
+It mirrors `set_can_freeze`. Each global block's **image anchor source**
+S_l(t, y) (S for the tokens, s_l for the linear source) is replaced by:
+- `all`: `E_t mean_y S_l`, one vector per block;
+- `class`: `mean_y' S_l(t, y')` at the sample's t;
+- `time`: `E_t' S_l(t', y)` for the sample's y; the null class keeps its own average.
+
+`E_t` and `mean_y` are as for CAN (`logit_normal_nodes`, 64 nodes; the real
+classes, null excluded).
+
+- **Defined only** where S_l is a function of (t, y): the linear source, or
+  tokens with `global_readback: false`. In full mode S reads the image through
+  G, so `set_global_freeze` raises.
+- **Image anchor only.** For tokens only the anchor is replaced
+  (`terms(S_img=…)`); the token stream keeps its own S.
+- **Capture.** `capture_sources(t, y)` runs the model's own forward on a zero
+  image with the freeze off; pre-hooks record each mixer's source.
+- **Tables.** `all` / `time` are built at set time from the current weights,
+  so `evaluate.py` sets the freeze inside `swap_ema`. A forward after any
+  in-place weight change raises (`_version` of every parameter).
+- **`class`.** Computed per distinct t and cached per t value (the sampler
+  reuses its t grid).
+- **Forward path.** The token source without a freeze is
+  `JiTSpatialMamba.forward` untouched. Otherwise `_forward_global` runs the
+  same loop and passes block i ≥ start its source.
+- **Outputs.** Default out dir `eval_globalfreeze_<mode>`, recorded in
+  `eval_results.json`. The flag is exclusive with the CAN flags.
+- **Notebooks.** The write-only notebook is now eval-only (`RUN_TRAIN = False`,
+  `RUN_PLAIN = False`, `FREEZE_MODES = ["class", "all", "time"]`). It re-runs
+  the freeze CPU test every session before the evals.
+
+`tests/test_spatial_global_freeze_offset_cpu.py` proves:
+- tokens without a freeze are bit-identical to `d13b59e` (pinned;
+  `GLOBAL_FREEZE_REFERENCE=<rev>` overrides);
+- write-only S is image-independent (`== 0`);
+- the override with the captured S reproduces the output (float64);
+- the three tables and frozen forwards equal a naive float64 loop, with their
+  invariances, on both sources;
+- the guards and the class cache;
+- linear at zero-init equals the no-gate model (`== 0`, same RNG);
+- `SpatialOffsetSSM` equals a naive transcription;
+- no tokens and no dead parameters in the linear model;
+- the counts, both `build_model`s and the signature back-compat;
+- the diagnostic's `tok_read` and linear metrics.
+
+`check_spatial_global_cuda.py --config offset-linear` is the GPU check.
 
 When adding a new arm, keep the "off" setting byte-identical to the previous
 model and prove it in a CPU test under `tests/` (see
@@ -730,11 +814,13 @@ model and prove it in a CPU test under `tests/` (see
 `build_model` is duplicated in `scripts/run_experiment.py` and
 `scripts/evaluate.py`. These have drifted apart before — **update both** whenever
 a model flag is added (for `vmamba`, `spatial_mamba`, `vmamba_sasf`, `vmamba2` and `spatial_global` alike), or evaluation
-will silently build a different model than training did. `evaluate.py --can_zero`
-and `--can_freeze` (CAN eval ablations; `--can_freeze` is set inside the EMA swap)
-have no training counterpart. Both entry points check the checkpoint's
+will silently build a different model than training did. `evaluate.py --can_zero`,
+`--can_freeze` and `--global_freeze` (eval ablations; the freezes are set inside
+the EMA swap) have no training counterpart. Both entry points check the checkpoint's
 `model_signature` (see the register cross-attention section), so a config that
-builds another architecture is refused instead of loading on matching shapes.
+builds another architecture is refused instead of loading on matching shapes. A
+key missing from a saved signature (a constructor argument added later) matches
+when the config leaves it at the class default.
 `scripts/profile_model.py` passes only `feature_rope`, `a_tie`, `bc_rope` and `scan_paths` through for vmamba (not `aux_tokens`) and no conditioning flags
 at all, and does not build `spatial_mamba` or `spatial_global`; complexity numbers come from `evaluate.py::build_model` via
 `notebooks/tiny_imagenet/jit-s2-vmamba-tinyin-complexity.ipynb`.

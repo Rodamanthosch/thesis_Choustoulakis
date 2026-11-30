@@ -271,6 +271,7 @@ def build_model(cfg):
             global_len=m.get("global_len", 8),
             global_start=m.get("global_start", 4),
             global_readback=m.get("global_readback", True),
+            global_source=m.get("global_source", "tokens"),
             # spatial_mamba options: passed only so JiTSpatialGlobal can assert them off
             in_context_len=m.get("in_context_len", 0),
             in_context_positions=m.get("in_context_positions", None),

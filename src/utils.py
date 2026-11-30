@@ -127,12 +127,14 @@ def _canonical(v):
     return repr(v)
 
 
-def model_signature(cfg):
+def model_signature(cfg, allow_missing_required=False):
     """Canonical architecture of cfg: {"model": experiment.model, <every
     constructor argument>: value}, each argument taken from cfg["model"] when
     present and from the class's default otherwise; tuples / lists / numbers
     normalised; non-architectural keys (grad_checkpoint) dropped. Keys of
-    cfg["model"] that are not constructor arguments are ignored."""
+    cfg["model"] that are not constructor arguments are ignored.
+    allow_missing_required: skip required arguments the config lacks (used to
+    read the class defaults alone)."""
     import importlib, inspect
     arch = cfg["experiment"]["model"]
     m = dict(cfg["model"])
@@ -146,6 +148,8 @@ def model_signature(cfg):
             sig[name] = _canonical(m[name])
         elif p.default is not inspect.Parameter.empty:
             sig[name] = _canonical(p.default)
+        elif allow_missing_required:
+            continue
         else:
             raise KeyError(f"config model section lacks required argument {name!r} of {cls_name}")
     return sig
@@ -168,6 +172,14 @@ def check_model_signature(payload, cfg, allow_mismatch=False, what="checkpoint")
               f"metadata existed); loading it on tensor names / shapes only.")
         return None
     diff = signature_diff(saved, model_signature(cfg))
+    # A constructor argument added after the checkpoint was saved is absent from
+    # its signature; it matches when the config leaves it at the class default
+    # (which reproduces the model the checkpoint was trained as).
+    if any(sv == "<missing>" for sv, _ in diff.values()):
+        defaults = model_signature({"experiment": cfg["experiment"], "model": {}},
+                                   allow_missing_required=True)
+        diff = {k: (sv, cv) for k, (sv, cv) in diff.items()
+                if not (sv == "<missing>" and k in defaults and cv == defaults[k])}
     if not diff:
         return True
     lines = "\n".join(f"    {k}: {what} {sv!r} != config {cv!r}" for k, (sv, cv) in diff.items())

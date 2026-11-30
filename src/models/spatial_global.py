@@ -57,7 +57,24 @@ the raw in_proj output (no conv, no SiLU): these get the centre tap + bias and
 SiLU (spatial_mamba's token_conv convention for the aux tokens), so u^e lives on
 the same distribution as the image u that v = Delta * u is built from.
 
-Proven by tests/test_spatial_global_cpu.py; scripts/check_spatial_global_cuda.py
+global_source="linear" is the token-free control: no condition tokens at all
+(global_len 0, scan length H*W in every block); each block l >= global_start
+adds its own offset s_l = W_l SiLU(c) (c = t_emb + y_emb, the adaLN vector;
+W_l zero-init, no bias: spatial_mamba's CANGenerator) where the token path adds
+a_xe * S, i.e. h = SASF(x + s_l) (SpatialOffsetSSM). At zero-init it computes
+the no-gate JiTSpatialMamba function exactly.
+
+Eval ablation set_global_freeze("all" | "class" | "time") replaces the image's
+anchor source (S_l for the tokens, s_l for the linear source) by an average of
+S_l(t, y): over t and the real classes, over the real classes at the sample's
+t, or over t for the sample's class, as set_can_freeze does for CAN. Defined
+only where S_l is a function of (t, y) alone: the linear source, or the token
+source in write-only mode (in full mode S depends on the image through G).
+The anchor source reaches the mixer through the block's `can` slot (CAN is
+asserted off in this model): None, or a (B, d_inner) tensor.
+
+Proven by tests/test_spatial_global_cpu.py and
+tests/test_spatial_global_freeze_offset_cpu.py; scripts/check_spatial_global_cuda.py
 is the GPU check.
 """
 
@@ -66,7 +83,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 
-from src.models.spatial_mamba import StructureAwareSSM, JiTSpatialMamba
+from src.models.spatial_mamba import (StructureAwareSSM, JiTSpatialMamba, CANGenerator,
+                                     CAN_FREEZE_MODES, logit_normal_nodes)
+
+GLOBAL_SOURCES = ("tokens", "linear")
+GLOBAL_FREEZE_MODES = CAN_FREEZE_MODES          # ("all", "class", "time")
 
 
 class SpatialGlobalSSM(StructureAwareSSM):
@@ -100,11 +121,14 @@ class SpatialGlobalSSM(StructureAwareSSM):
         dt = torch.einsum("brl,dr->bdl", dt_r, self.dt_projs_weight)
         return dt, B_ssm, C_ssm
 
-    def terms(self, x, H, W):
+    def terms(self, x, H, W, S_img=None):
         """Everything before the output norm, as a dict (the forward, the proofs
         and the diagnostic share it): z, u_e, u_g, dt, B_x, C_x, dt_e, B_e, C_e,
         ve, S, G, states (the kernel's, before the anchor), anchor (a_xe * S),
-        h (fused anchored states), y_g (image rows), y_e (token rows, fp32)."""
+        h (fused anchored states), y_g (image rows), y_e (token rows, fp32).
+
+        S_img (B, d_inner) or None: replaces S in the IMAGE anchor only
+        (set_global_freeze); the token rows keep this block's own S."""
         B, L_in, _ = x.shape
         d_inner, HW = self.d_inner, H * W
         M = L_in - HW
@@ -145,7 +169,8 @@ class SpatialGlobalSSM(StructureAwareSSM):
         )                                                                      # (B, d_inner, HW)
         # 6. anchor BEFORE SASF, fuse, observe
         with torch.autocast(device_type=x.device.type, enabled=False):
-            anchor = self.alpha_xe.to(ct)[None, :, None] * S                    # (B, d_inner, 1)
+            S_anchor = S if S_img is None else S_img.to(ct)[..., None]
+            anchor = self.alpha_xe.to(ct)[None, :, None] * S_anchor             # (B, d_inner, 1)
             anchored = (states.to(ct) + anchor).to(states.dtype)
         h = self.state_fusion(anchored.view(B, d_inner, H, W)).reshape(B, d_inner, HW)
         y_g = h * C_x + u_g * self.Ds.view(-1, 1)                              # (B, d_inner, HW)
@@ -162,14 +187,71 @@ class SpatialGlobalSSM(StructureAwareSSM):
                     y_g=y_g, y_e=y_e)
 
     def forward(self, x, H, W, can=None):
-        """x: (B, M + H*W, D) -> same shape. `can` is accepted (JiTSpatialBlock
-        passes it) and must be None: CAN kernels are not combined with this."""
-        assert can is None, "spatial_global does not support the CAN kernels"
+        """x: (B, M + H*W, D) -> same shape. JiTSpatialBlock's `can` slot carries
+        None or a frozen anchor source S (B, d_inner) (set_global_freeze); CAN
+        kernels are not combined with this model."""
+        assert can is None or torch.is_tensor(can), (
+            "spatial_global does not support the CAN kernels (the can slot carries "
+            "the frozen anchor source)")
         if x.shape[1] == H * W:
+            assert can is None, "an anchor source needs the condition tokens"
             return StructureAwareSSM.forward(self, x, H, W)
-        t = self.terms(x, H, W)
+        t = self.terms(x, H, W, S_img=can)
         y = torch.cat([t["y_e"].to(t["y_g"].dtype), t["y_g"]], dim=-1)          # (B, d_inner, M+HW)
         y = self.out_norm(y.transpose(1, 2))
+        if t["z"] is not None:
+            y = y * F.silu(t["z"])
+        return self.proj_drop(self.out_proj(y))
+
+
+class SpatialOffsetSSM(StructureAwareSSM):
+    """StructureAwareSSM (d_state 1, no tokens) whose scan states are offset by
+    a per-sample vector s (B, d_inner) BEFORE SASF: h = SASF(x + s), y = C h +
+    D u. The token-free control of global_source="linear": s = W_l SiLU(c) is
+    computed by the model and arrives through the block's `can` slot. Same
+    parameters as StructureAwareSSM; s = 0 is StructureAwareSSM.forward
+    exactly (the same operations, plus + 0)."""
+    def __init__(self, d_model, d_conv=3, expand=1, gate=True, dilations=(1, 3, 5),
+                 proj_drop=0.0):
+        super().__init__(d_model=d_model, d_state=1, d_conv=d_conv, expand=expand,
+                         gate=gate, dilations=dilations, proj_drop=proj_drop)
+
+    def terms(self, x, H, W, s):
+        """dict: z, u_g, dt, B_x, C_x, states (the kernel's), anchor (s as
+        (B, d_inner, 1)), h (fused offset states), y_g (before the output norm)."""
+        B, L, _ = x.shape
+        d_inner, HW = self.d_inner, H * W
+        assert L == HW, "SpatialOffsetSSM takes the grid only; got L=%d for %dx%d" % (L, H, W)
+        xz = self.in_proj(x)
+        u, z = xz.chunk(2, dim=-1) if self.gate else (xz, None)
+        u = u.view(B, H, W, d_inner).permute(0, 3, 1, 2).contiguous()
+        u = self.act(self.conv2d(u)).reshape(B, d_inner, HW)                   # (B, d_inner, HW)
+        x_dbl = torch.einsum("bdl,od->bol", u, self.x_proj_weight)
+        dt_r, B_ssm, C_ssm = torch.split(x_dbl, [self.dt_rank, 1, 1], dim=1)
+        dt = torch.einsum("brl,dr->bdl", dt_r, self.dt_projs_weight)
+        ct = torch.promote_types(u.dtype, torch.float32)
+        A = -torch.exp(self.A_logs.to(ct))                                     # (d_inner, 1)
+        B_scan = B_ssm.unsqueeze(1).contiguous()                               # (B, 1, 1, HW)
+        states = selective_scan_fn(
+            u, dt.contiguous(), A, B_scan, torch.ones_like(B_scan), None,
+            z=None,
+            delta_bias=self.dt_projs_bias.to(ct),
+            delta_softplus=True,
+            return_last_state=False,
+        )                                                                      # (B, d_inner, HW)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            anchor = s.to(ct)[..., None]                                       # (B, d_inner, 1)
+            anchored = (states.to(ct) + anchor).to(states.dtype)
+        h = self.state_fusion(anchored.view(B, d_inner, H, W)).reshape(B, d_inner, HW)
+        y_g = h * C_ssm + u * self.Ds.view(-1, 1)
+        return dict(z=z, u_g=u, dt=dt, B_x=B_ssm, C_x=C_ssm, states=states,
+                    anchor=anchor, h=h, y_g=y_g)
+
+    def forward(self, x, H, W, can=None):
+        """x: (B, H*W, D); `can` is the offset s (B, d_inner) (required)."""
+        assert torch.is_tensor(can), "SpatialOffsetSSM needs its offset s in the can slot"
+        t = self.terms(x, H, W, can)
+        y = self.out_norm(t["y_g"].transpose(1, 2))
         if t["z"] is not None:
             y = y * F.silu(t["z"])
         return self.proj_drop(self.out_proj(y))
@@ -185,6 +267,10 @@ class JiTSpatialGlobal(JiTSpatialMamba):
     new). The swap runs under fork_rng, so the RNG state after construction
     (and every shared weight) equals the Spatial prefix model's at the same
     seed. global_len=0 is JiTSpatialMamba's baseline, unchanged.
+
+    global_source="linear" (with global_len 0) instead swaps those mixers for
+    SpatialOffsetSSM and adds offset_proj[k] (zero-init W_l SiLU(c)); see the
+    module docstring, set_global_freeze for the eval ablation.
 
     spatial_mamba's other token / conditioning options are accepted only to be
     asserted off, so a config that sets one fails loudly instead of being
@@ -217,6 +303,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         global_len=8,                  # M; 0 = the JiTSpatialMamba baseline
         global_start=4,                # block the tokens join at
         global_readback=True,          # False = "write only": no G, no alpha_ex
+        global_source="tokens",        # "linear": no tokens, s_l = W_l SiLU(c) instead
         # ── spatial_mamba options: accepted ONLY to be asserted off ──
         in_context_len=0,
         in_context_positions=None,
@@ -255,10 +342,20 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             and global_len >= 0, "global_len must be an int >= 0; got %r" % (global_len,)
         assert isinstance(global_readback, bool), (
             "global_readback must be true or false; got %r" % (global_readback,))
-        if global_len > 0:
-            assert isinstance(global_start, int) and 0 <= global_start < depth, (
-                "global_start must be a block index in [0, %d); got %r"
-                % (depth, global_start))
+        assert global_source in GLOBAL_SOURCES, "Unknown global_source=%r (use %s)" % (
+            global_source, " | ".join(GLOBAL_SOURCES))
+        if global_source == "linear":
+            assert global_len == 0, (
+                "global_source=linear has no condition tokens: set global_len: 0 "
+                "(got %r)" % (global_len,))
+            assert global_readback is False, (
+                "global_source=linear has no tokens to read back: set "
+                "global_readback: false")
+        if global_len > 0 or global_source == "linear":
+            assert isinstance(global_start, int) and not isinstance(global_start, bool) \
+                and 0 <= global_start < depth, (
+                    "global_start must be a block index in [0, %d); got %r"
+                    % (depth, global_start))
 
         super().__init__(
             input_size=input_size, patch_size=patch_size, in_channels=in_channels,
@@ -275,6 +372,26 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         self.global_len = global_len
         self.global_start = global_start
         self.global_readback = global_readback
+        self.global_source = global_source
+        self.global_freeze = None       # eval-only: see set_global_freeze
+
+        if global_source == "linear":
+            # Same fork as the token path: the shared weights and the RNG state
+            # after construction equal the no-gate baseline's at the same seed.
+            # The offset generators are raw zero Parameters: no random numbers.
+            with torch.random.fork_rng(devices=[]):
+                for i in range(global_start, depth):
+                    block = self.blocks[i]
+                    old = block.mixer
+                    new = SpatialOffsetSSM(
+                        hidden_size, d_conv=d_conv, expand=expand, gate=gate,
+                        dilations=sasf_dilations, proj_drop=old.proj_drop.p)
+                    new = new.to(device=old.in_proj.weight.device)
+                    new.load_state_dict(old.state_dict(), strict=True)
+                    block.mixer = new
+            d_inner = int(expand * hidden_size)
+            self.offset_proj = nn.ModuleList(
+                [CANGenerator(hidden_size, (d_inner,)) for _ in range(global_start, depth)])
 
         if global_len > 0:
             # StructureAwareSSM.__init__ draws random numbers (x_proj, dt init);
@@ -292,3 +409,171 @@ class JiTSpatialGlobal(JiTSpatialMamba):
                     assert not unexpected and all(k.startswith("alpha_") for k in missing), \
                         (missing, unexpected)
                     block.mixer = new
+
+    # ── anchor sources (offset / frozen memory) ──────────────────────────────
+
+    def global_mixers(self):
+        """The mixers that read an anchor source: blocks global_start .. depth-1
+        (empty for the token source at global_len 0)."""
+        if self.global_source == "tokens" and self.global_len == 0:
+            return []
+        return [b.mixer for b in self.blocks[self.global_start:]]
+
+    def _anchor_sources(self, c, t, y):
+        """(B, n_blocks, d_inner) anchor sources for blocks global_start ..
+        depth-1, or None (token source, not frozen: each block uses its own S)."""
+        if self.global_freeze is not None:
+            return self._frozen_sources(c, t, y)
+        if self.global_source == "linear":
+            return torch.stack([g(c) for g in self.offset_proj], dim=1)
+        return None
+
+    def forward(self, x, t, y):
+        """x: (B, C, H, W) | t: (B,) | y: (B,) -> (B, C, H, W). The token source
+        without a freeze is JiTSpatialMamba.forward unchanged."""
+        if self.global_source == "tokens" and self.global_freeze is None:
+            return super().forward(x, t, y)
+        return self._forward_global(x, t, y)
+
+    def _forward_global(self, x, t, y, sources=None):
+        """JiTSpatialMamba.forward's loop (class-token insertion / strip for the
+        token source; no aux tokens or CAN, both asserted off) with block i >=
+        global_start given sources[:, i - global_start] in its can slot.
+        sources None: _anchor_sources(c, t, y)."""
+        t_emb = self.t_embedder(t)
+        y_emb = self.y_embedder(y)
+        c = t_emb + y_emb
+        if sources is None:
+            sources = self._anchor_sources(c, t, y)
+
+        x = self.x_embedder(x)
+        x = x + self.pos_embed
+
+        H = W = self.grid_size
+        for i, block in enumerate(self.blocks):
+            if self.in_context_len > 0 and i == self.in_context_start:
+                ctx = torch.stack([y_emb] * self.in_context_len, dim=1)
+                x = torch.cat([ctx + self.incontext_pos_embed, x], dim=1)
+            src = None
+            if sources is not None and i >= self.global_start:
+                src = sources[:, i - self.global_start]
+            x = block(x, c, H, W, src)
+
+        if self.in_context_len > 0:
+            x = x[:, self.in_context_len:, :]
+        x = self.final_layer(x, c)
+        return self.unpatchify(x)
+
+    @torch.no_grad()
+    def capture_sources(self, t, y, chunk=256):
+        """S_l(t, y) for every global block, (B, n_blocks, d_inner), through the
+        model's OWN forward on a zero image with any freeze off: a pre-hook on
+        each global mixer records its anchor source (the token memory S from
+        SpatialGlobalSSM.terms; the offset s the linear mixer receives). Only
+        meaningful where S_l does not depend on the image (set_global_freeze)."""
+        mixers = self.global_mixers()
+        assert mixers, "this model has no global blocks"
+        saved, self.global_freeze = self.global_freeze, None
+        rec = {}
+
+        def make_hook(j):
+            def hook(mod, args):
+                xm, H, W = args[:3]
+                if isinstance(mod, SpatialOffsetSSM):
+                    rec[j] = args[3]
+                else:
+                    rec[j] = mod.terms(xm, H, W)["S"][..., 0]
+            return hook
+
+        hooks = [m.register_forward_pre_hook(make_hook(j)) for j, m in enumerate(mixers)]
+        out = []
+        try:
+            dev, dt = self.pos_embed.device, self.pos_embed.dtype
+            for s in range(0, len(t), chunk):
+                tb, yb = t[s:s + chunk], y[s:s + chunk]
+                rec.clear()
+                x0 = torch.zeros(len(tb), self.in_channels, self.input_size, self.input_size,
+                                 device=dev, dtype=dt)
+                self.forward(x0, tb, yb)
+                out.append(torch.stack([rec[j] for j in range(len(mixers))], dim=1))
+        finally:
+            for h in hooks:
+                h.remove()
+            self.global_freeze = saved
+        return torch.cat(out)
+
+    def _global_versions(self):
+        """In-place version counters of every parameter (S_l reads nearly all)."""
+        return tuple(p._version for p in self.parameters())
+
+    @torch.no_grad()
+    def set_global_freeze(self, mode=None, P_mean=None, P_std=None, n_nodes=64):
+        """Eval ablation: replace each global block's image anchor source S_l(t, y)
+        (alpha_xe * S for the tokens, s_l for the linear source) by an average,
+        on the same weights. mode None restores the normal path.
+
+          "all"   S_l := E_t mean_y S_l(t, y), one fixed vector per block
+          "class" S_l(t, y) := mean_y' S_l(t, y') at the sample's own t
+                  (per distinct t in the batch, cached per t value)
+          "time"  S_l(t, y) := E_t' S_l(t', y) for the sample's own y (the
+                  null class keeps its own time-average)
+
+        E_t is the training density t = sigmoid(N(P_mean, P_std)) by
+        Gauss-Hermite quadrature (logit_normal_nodes, n_nodes); mean_y is over
+        the num_classes real classes, null excluded (set_can_freeze's
+        conventions). For the token source only the image anchor is frozen;
+        the token stream runs unchanged. Requires S_l to be a function of
+        (t, y): the linear source, or the token source in write-only mode.
+        The tables are built from the CURRENT weights: call this after an EMA
+        swap; a forward on weights changed in place since then raises.
+        """
+        if mode is None:
+            self.global_freeze = None
+            return
+        assert mode in GLOBAL_FREEZE_MODES, "Unknown global freeze mode %r (use %s)" % (
+            mode, " | ".join(GLOBAL_FREEZE_MODES))
+        if self.global_source == "tokens":
+            assert self.global_len > 0, "global_len 0: there is no memory to freeze"
+            assert not self.global_readback, (
+                "set_global_freeze needs global_readback false: in full mode the "
+                "tokens read the image memory G, so S_l depends on the image")
+        self.global_freeze = None
+        tables = {}
+        if mode in ("all", "time"):
+            assert P_mean is not None and P_std is not None, \
+                "freeze %r averages over t: pass P_mean, P_std" % mode
+            dev = self.pos_embed.device
+            ts, ws = logit_normal_nodes(P_mean, P_std, n_nodes)
+            nc = self.num_classes
+            ys = torch.arange(nc + 1, device=dev)                       # incl. null
+            acc, dtype = 0.0, None
+            for t_i, w_i in zip(ts.tolist(), ws.tolist()):
+                S = self.capture_sources(torch.full((nc + 1,), t_i, device=dev), ys)
+                dtype = S.dtype
+                acc = acc + w_i * S.double()                            # (nc + 1, nb, d)
+            tables["S"] = (acc if mode == "time" else acc[:nc].mean(0)).to(dtype)
+        self.global_freeze = {"mode": mode, "tables": tables, "n_nodes": int(n_nodes),
+                              "class_cache": {}, "versions": self._global_versions()}
+
+    def _frozen_sources(self, c, t, y):
+        fz = self.global_freeze
+        assert fz["versions"] == self._global_versions(), (
+            "global freeze tables were built from other weights (EMA swapped after "
+            "set_global_freeze?); call set_global_freeze again")
+        if fz["mode"] == "all":
+            tab = fz["tables"]["S"]
+            return tab.unsqueeze(0).expand(c.shape[0], *tab.shape)
+        if fz["mode"] == "time":
+            return fz["tables"]["S"][y]
+        # "class": the mean over the real classes at each distinct t, cached per
+        # t value (the sampler reuses the same t grid in every batch)
+        nc = self.num_classes
+        ys = torch.arange(nc, device=c.device)
+        t_u, inv = torch.unique(t, return_inverse=True)
+        rows = []
+        for tu in t_u:
+            key = float(tu)
+            if key not in fz["class_cache"]:
+                fz["class_cache"][key] = self.capture_sources(tu.expand(nc), ys).mean(0)
+            rows.append(fz["class_cache"][key])
+        return torch.stack(rows)[inv]

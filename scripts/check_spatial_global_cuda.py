@@ -20,9 +20,14 @@ added to the states before SASF.
   4. fvcore (src/flops_counter.count_complexity): params and MACs of the same
      list, against the expected deltas over the baseline.
 
+--config offset-linear checks the token-free control (global_source linear,
+SpatialOffsetSSM): exactness with a random offset s, bf16 with scan L = 64 in
+every block and non-zero offset_proj grads, 30,865,764 params, and fvcore
++1,179,648 MACs (the 8 offset linears) over the no-gate baseline.
+
 Run (on GPU, from the repo root):
     PYTHONPATH=. python scripts/check_spatial_global_cuda.py --config full
-    (--config writeonly; --skip-cost to stop after 2)
+    (--config writeonly | offset-linear; --skip-cost to stop after 2)
 """
 import argparse
 import copy
@@ -38,11 +43,11 @@ from mamba_ssm.ops.selective_scan_interface import selective_scan_fn, selective_
 
 import src.models.spatial_mamba as spatial_mod
 import src.models.spatial_global as global_mod
-from src.models.spatial_global import SpatialGlobalSSM
+from src.models.spatial_global import SpatialGlobalSSM, SpatialOffsetSSM
 from scripts.evaluate import build_model
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--config", default="full", choices=("full", "writeonly"))
+ap.add_argument("--config", default="full", choices=("full", "writeonly", "offset-linear"))
 ap.add_argument("--skip-cost", action="store_true")
 args = ap.parse_args()
 
@@ -53,12 +58,15 @@ ok = True
 CFG_DIR = "configs/tiny_imagenet"
 GLOBAL = {n: f"{CFG_DIR}/jit-s2-spatial-nogate-global-{n}.yaml"
           for n in ("full", "writeonly")}
+OFFSET = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-linear.yaml"
+CONFIGS = dict(GLOBAL, **{"offset-linear": OFFSET})
 BASE = f"{CFG_DIR}/jit-s2-spatial-nogate.yaml"
 INCONTEXT = f"{CFG_DIR}/jit-s2-spatial-nogate-incontext-class3.yaml"
-PARAMS = {"full": 29_697_636, "writeonly": 29_694_948}
+PARAMS = {"full": 29_697_636, "writeonly": 29_694_948, "offset-linear": 30_865_764}
 # MACs over the baseline: the token rows' linears (no scan, no SASF) + the S
 # and G einsums (block 11: S only). The token read is elementwise (uncounted).
-EST_DMACS = {"full": 95_797_248, "writeonly": 95_625_216}
+# offset-linear: the 8 offset linears W_l SiLU(c), 8 x 384 x 384; the add is elementwise.
+EST_DMACS = {"full": 95_797_248, "writeonly": 95_625_216, "offset-linear": 1_179_648}
 
 
 def set_scan(fn):
@@ -81,7 +89,7 @@ def runs(lengths):
 
 
 # ── 1. mixer: CUDA fp32 vs CPU reference ─────────────────────────────────────
-def compare(name, module, x):
+def compare(name, module, x, s=None):
     torch.manual_seed(0)
     cpu = module.eval()
     with torch.no_grad():
@@ -89,10 +97,10 @@ def compare(name, module, x):
             p.add_(0.02 * torch.randn_like(p))
     gpu = copy.deepcopy(cpu).to(dev)
     with torch.no_grad():
-        y_gpu = gpu(x.to(dev), 8, 8).cpu()
+        y_gpu = gpu(x.to(dev), 8, 8, None if s is None else s.to(dev)).cpu()
         set_scan(selective_scan_ref)                     # CPU reference path
         try:
-            y_cpu = cpu(x, 8, 8)
+            y_cpu = cpu(x, 8, 8, s)
         finally:
             set_scan(selective_scan_fn)
     e = ((y_gpu - y_cpu).abs().max() / y_cpu.abs().max()).item()
@@ -109,9 +117,14 @@ for readback in (True, False):
                           SpatialGlobalSSM(384, gate=gate, dilations=(1, 2, 3),
                                            readback=readback, emit_tokens=emit),
                           torch.randn(4, 16 + 64, 384))
+for gate in (False, True):
+    torch.manual_seed(1)
+    ok &= compare(f"offset (linear source), gate={gate}",
+                  SpatialOffsetSSM(384, gate=gate, dilations=(1, 2, 3)),
+                  torch.randn(4, 64, 384), s=0.5 * torch.randn(4, 384))
 
 # ── 2. end to end under bf16 (--config) ──────────────────────────────────────
-cfg = yaml.safe_load(open(GLOBAL[args.config]))
+cfg = yaml.safe_load(open(CONFIGS[args.config]))
 mc = cfg["model"]
 res, n_cls = mc["input_size"], mc["num_classes"]
 hw = (res // mc["patch_size"]) ** 2
@@ -123,13 +136,15 @@ def recording(u, *a, **kw):
     return selective_scan_fn(u, *a, **kw)
 
 
-terms_orig = SpatialGlobalSSM.terms
+OFFSET_RUN = args.config == "offset-linear"
+MIXER_CLS = SpatialOffsetSSM if OFFSET_RUN else SpatialGlobalSSM
+terms_orig = MIXER_CLS.terms
 
 
-def terms_rec(self, x, H, W):
-    out = terms_orig(self, x, H, W)
+def terms_rec(self, *a, **kw):
+    out = terms_orig(self, *a, **kw)
     for key in ("ve", "S", "G", "anchor", "y_e"):
-        if out[key] is not None:
+        if out.get(key) is not None:
             DTYPES.add((key, out[key].dtype))
     return out
 
@@ -142,16 +157,20 @@ with torch.no_grad():                        # leave the zero (identity) init so
 n_par = sum(p.numel() for p in m.parameters())
 xb = torch.randn(2, 3, res, res, device=dev)
 set_scan(recording)
-SpatialGlobalSSM.terms = terms_rec
+MIXER_CLS.terms = terms_rec
 try:
     with torch.autocast("cuda", dtype=torch.bfloat16):
         out = m(xb, torch.rand(2, device=dev), torch.randint(0, n_cls, (2,), device=dev))
     out.float().pow(2).mean().backward()
 finally:
     set_scan(selective_scan_fn)
-    SpatialGlobalSSM.terms = terms_orig
-grads = {"incontext_pos_embed": m.incontext_pos_embed.grad}
-grads.update({n: p.grad for n, p in m.named_parameters() if ".alpha_" in n})
+    MIXER_CLS.terms = terms_orig
+if OFFSET_RUN:   # the offset generators (and, as a control, no token slots)
+    grads = {n: p.grad for n, p in m.named_parameters() if n.startswith("offset_proj.")}
+    assert not hasattr(m, "incontext_pos_embed") or m.in_context_len == 0
+else:
+    grads = {"incontext_pos_embed": m.incontext_pos_embed.grad}
+    grads.update({n: p.grad for n, p in m.named_parameters() if ".alpha_" in n})
 grads_ok = all(g is not None and torch.isfinite(g).all().item() and g.abs().sum().item() > 0
                for g in grads.values())
 fp32 = len(DTYPES) > 0 and all(dt == torch.float32 for _, dt in DTYPES)
@@ -160,7 +179,8 @@ good = (out.shape == xb.shape and torch.isfinite(out.float()).all().item()
 ok &= good
 print(f"2. {args.config} bf16 fwd+bwd: out {tuple(out.shape)}  scan L per block: {runs(SEEN)} "
       f"(want {hw} x{mc['depth']})  memories {sorted({str(d) for _, d in DTYPES})}  "
-      f"{len(grads)} slot/gain grads finite & non-zero: {grads_ok}  params {n_par:,}  "
+      f"{len(grads)} {'offset' if OFFSET_RUN else 'slot/gain'} grads finite & non-zero: "
+      f"{grads_ok}  params {n_par:,}  "
       f"{'OK' if good else 'FAIL'}")
 del m, out
 torch.cuda.empty_cache()
@@ -198,7 +218,7 @@ def step_rate(cfg, bs=128, warmup=5, iters=20):
 
 
 RUNS = [("spatial no gate (reference)", BASE), ("+ 3 in-context class tokens", INCONTEXT)]
-RUNS += [(f"global {n}", p) for n, p in GLOBAL.items()]
+RUNS += [(f"global {n}", p) for n, p in CONFIGS.items()]
 r_ref = None
 for name, path in RUNS:
     try:

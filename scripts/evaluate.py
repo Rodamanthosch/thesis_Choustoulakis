@@ -208,6 +208,7 @@ def build_model(cfg):
             global_len=m.get("global_len", 8),
             global_start=m.get("global_start", 4),
             global_readback=m.get("global_readback", True),
+            global_source=m.get("global_source", "tokens"),
             # spatial_mamba options: passed only so JiTSpatialGlobal can assert them off
             in_context_len=m.get("in_context_len", 0),
             in_context_positions=m.get("in_context_positions", None),
@@ -284,6 +285,13 @@ def main():
     parser.add_argument("--can_freeze_sites", nargs="+", default=["dwconv", "sasf"],
                         choices=["dwconv", "sasf"],
                         help="Sites --can_freeze applies to (default: both).")
+    parser.add_argument("--global_freeze", default=None, choices=["all", "class", "time"],
+                        help="spatial_global (global_source linear, or tokens in write-only "
+                             "mode): replace each global block's image anchor source "
+                             "S_l(t, y) by an average on the same checkpoint -- all: over t "
+                             "(training density) and the real classes; class: over the real "
+                             "classes at the sample's t; time: over t for the sample's class. "
+                             "Eval ablation.")
     parser.add_argument("--grid", type=int, default=64,
                         help="Also save grid.png in out_dir: this many of the generated "
                              "samples, evenly spaced over the label order (0 = off). The "
@@ -296,6 +304,8 @@ def main():
                              "the config's architecture (refused by default).")
     args = parser.parse_args()
     assert not (args.can_zero and args.can_freeze), "--can_zero and --can_freeze are exclusive"
+    assert not (args.global_freeze and (args.can_zero or args.can_freeze)), \
+        "--global_freeze is exclusive with --can_zero / --can_freeze"
     args.can_freeze_sites = sorted(set(args.can_freeze_sites))
 
     # ─── BUG #9 FIX: deterministic generation ──────────────────────────────
@@ -329,6 +339,8 @@ def main():
         default_eval += "_canzero_" + "_".join(sorted(args.can_zero))
     if args.can_freeze:
         default_eval += f"_canfreeze_{args.can_freeze}_" + "_".join(args.can_freeze_sites)
+    if args.global_freeze:
+        default_eval += f"_globalfreeze_{args.global_freeze}"
     out_dir = args.out_dir or os.path.join(os.path.dirname(args.checkpoint), default_eval)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -349,6 +361,10 @@ def main():
         print(f"  CAN frozen  : {args.can_freeze} at {', '.join(args.can_freeze_sites)} "
               f"(dK averaged over {'t and class' if args.can_freeze == 'all' else args.can_freeze}"
               f"; generation only)")
+    if args.global_freeze:
+        over = {"all": "t and class", "class": "class", "time": "t"}[args.global_freeze]
+        print(f"  Global frozen: {args.global_freeze} (S_l averaged over {over}; "
+              f"generation only)")
     print(f"  Device      : {device}")
     print(f"{'='*60}\n")
 
@@ -385,6 +401,9 @@ def main():
     results = {"can_zero": sorted(args.can_zero)} if args.can_zero else {}
     if args.can_freeze:   # applied inside the EMA swap below (tables read the weights)
         results["can_freeze"] = {"mode": args.can_freeze, "sites": args.can_freeze_sites}
+    if args.global_freeze:   # applied inside the EMA swap below (tables read the weights)
+        assert hasattr(net, "set_global_freeze"), "--global_freeze needs a spatial_global model"
+        results["global_freeze"] = {"mode": args.global_freeze}
 
     # ── 1. Complexity (MACs, params, throughput) ──────────────────────────────
     # ─── BUG #20 FIX: use src/flops_counter.py instead of thop. ─────────────
@@ -461,6 +480,9 @@ def main():
             net.set_can_freeze(args.can_freeze, sites=args.can_freeze_sites,
                                P_mean=cfg["diffusion"]["P_mean"],
                                P_std=cfg["diffusion"]["P_std"])
+        if args.global_freeze:   # after the swap: the averages read the EMA weights
+            net.set_global_freeze(args.global_freeze, P_mean=cfg["diffusion"]["P_mean"],
+                                  P_std=cfg["diffusion"]["P_std"])
         pbar = tqdm(total=args.n_samples, desc="Generating")
         while count < args.n_samples:
             bs = min(args.batch_size, args.n_samples - count)

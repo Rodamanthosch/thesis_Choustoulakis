@@ -1,0 +1,110 @@
+# ============================================================
+# JiT-B/16-Spatial-Mamba on ImageNet 256x256 -- NO GATE + REGISTER CROSS-ATTENTION A: read_scan_write, M = 32
+# ------------------------------------------------------------
+# jit-b16-spatial-nogate-incontext-class32-imagenet.yaml (same recipe, same
+# 32 registers from block 4) with the registers taken OUT of the scan and
+# connected to the patches by cross-attention instead. Per block 4-11:
+#   LPU1(X) -> X = ca_read(X, R) -> mixer residual on X ONLY
+#   -> R = ca_write(R, X) (blocks 4-10; block 11's write is not built: its R
+#   is stripped right after) -> LPU2(X) -> shared SwiGLU on [R, X] (block 11:
+#   on X only).
+# The registers NEVER enter the selective scan and have no mixer branch:
+# scan length 256 in every block (the class32 run scans 288 in blocks 4-11).
+# in_context_positions below is layout metadata only (it fixes the slot
+# order, kept equal to class32's); it places nothing in this variant.
+# 8 pre-reads + 7 post-writes = 15 CA modules.
+#
+# Registers: 32 class tokens [y_emb + learned slot], created ONCE at block 4
+# (zero-based; blocks 0-3 see the 256 patches only), updated by blocks 4-11,
+# stripped before the final layer. adaLN-Zero (mixer + FFN) unchanged.
+# READ = patches read registers (Q = X, K = V = R); WRITE = registers read
+# patches (Q = R, K = V = X). Each CA: pre-RMSNorms on both streams, Q/K/V to
+# width 256, 4 heads of 64, per-head QK RMSNorm, softmax(q k^T / 8) v, output
+# projection back to 768 (ZERO-init, so the residual starts as the identity;
+# Q/K/V xavier), residual on the query stream; no gate / LayerScale / adaLN.
+#
+#   CA module: 4*768*256 + 3*256 + 3*768 + 2*64 = 789,632 params
+#   model: 130,445,220 params (class32 118,600,740 + 15 x 789,632)
+#   CA per call: 2(256+32)*768*256 + 2*256*32*256 = 113,246,208 + 4,194,304
+#              = 117,440,512 MACs per image (norms / softmax excluded)
+#   CA total: 15 x 117,440,512 = 1,761,607,680 MACs per image
+#   GMACs not counted here (no fvcore locally): ~21.5 by hand count
+#   (class32 control ~20.1, minus the register rows' mixer, plus CA);
+#   evaluate.py prints the exact count.
+#
+# Code: src/models/spatial_mamba.py, src/register_attention.py;
+# tests/test_spatial_register_ca_cpu.py; scripts/check_spatial_register_ca_cuda.py.
+# ============================================================
+
+experiment:
+  name: jit-b16-spatial-imagenet-nogate-ca-read-scan-write-m32-w256-h4-lpuskip
+  model: spatial_mamba
+  dataset: imagenet
+  data_dir: /path/to/imagenet        # overridden by the launcher (folder with train/ + val/)
+  seed: 42
+
+model:
+  input_size: 256
+  patch_size: 16                     # 256/16 = 16x16 = 256 tokens (JiT-B/16). SAME for all variants.
+  in_channels: 3
+  hidden_size: 768                   # B scale
+  depth: 12
+  num_heads: 12                      # attention-parity arg; unused (CA has its own heads)
+  mlp_ratio: 4.0                     # FFN width: h = int(mlp_ratio * D * 2/3) = 2048
+  bottleneck_dim: 128
+  num_classes: 1000
+  attn_drop: 0.0
+  proj_drop: 0.0
+  d_state: 1                         # Spatial-Mamba setting; required
+  d_conv: 3
+  expand: 1                          # as B/16-VMamba (expand 1)
+  gate: false                        # true: LN(y)*SiLU(z) (paper Fig. 4) | false: no z branch
+  sasf_dilations: [1, 3, 5]          # paper's setting for the 16x16 grid
+  lpu: zero                          # Local Perception Units before mixer & FFN: none | zero | paper
+  # -- registers: 32 class tokens [y_emb + slot], created once at block 4 (zero-based) --
+  in_context_len: 32
+  in_context_start: 4                # JiT-B/16's in_context_start (depth/3)
+  in_context_content: class          # only class is ported to spatial_mamba
+  in_context_positions: [[0, 0], [0, 8], [1, 0], [1, 8], [2, 0], [2, 8], [3, 0], [3, 8], [4, 0], [4, 8], [5, 0], [5, 8], [6, 0], [6, 8], [7, 0], [7, 8], [8, 0], [8, 8], [9, 0], [9, 8], [10, 0], [10, 8], [11, 0], [11, 8], [12, 0], [12, 8], [13, 0], [13, 8], [14, 0], [14, 8], [15, 0], [15, 8]]   # metadata only here (A never scans R)
+  # -- register <-> patch cross-attention --
+  register_ca_mode: read_scan_write  # none | read_scan_write | read_scan | write_scan
+  register_ca_width: 256             # attention width A (independent of hidden_size / expand / num_heads)
+  register_ca_heads: 4               # head_dim = 256 / 4 = 64
+  register_lpu: skip                 # registers bypass both LPUs (required by the CA modes)
+  ffn: swiglu                        # one FFN per block, shared by registers and patches
+
+training:
+  epochs: 600                        # JiT paper / README (B/16 at 256); the launchers override it (default 100)
+  batch_size: 1024                   # EFFECTIVE total: micro-batch = 1024 / (world_size * accum_iter)
+  accum_iter: 4                      # 1 GPU: 4 x 256 = 1024; on 4+ GPUs set ACCUM=1 in the launcher
+  warmup_epochs: 5
+  blr: 5.0e-5                        # lr = blr * total_batch/256 = 2e-4 (JiT ImageNet lr)
+  optimizer: adamw
+  betas: [0.9, 0.95]
+  weight_decay: 0.0
+  ema_decay1: 0.9999
+  ema_decay2: 0.9996
+  amp: true
+
+diffusion:
+  P_mean: -0.8
+  P_std: 0.8
+  t_eps: 0.05                        # paper Table 9 (clip of 1-t)
+  noise_scale: 1.0                   # paper: 1.0 * image_size/256 = 1.0 at 256
+
+cfg:
+  label_drop_prob: 0.1
+  cfg_scale: 2.5                     # sweep at eval
+  cfg_interval: [0.1, 1.0]
+
+sampling:
+  method: heun
+  steps: 50
+  amp: true                        # bf16 autocast sampling, as JiT engine_jit.py evaluate()
+  n_samples: 50000                 # FID-50K / IS-50K (50 per class), the JiT protocol; --n_samples overrides
+
+checkpoint:
+  save_last_freq: 1                  # overwrite checkpoint-last.pt every epoch (resume point)
+  save_archive_freq: 50              # keep checkpoint-ep050.pt, -ep100.pt, ... -ep600.pt permanently
+  resume_from: null
+  output_dir: experiments/imagenet/jit-b16-spatial-nogate-ca-read-scan-write-m32

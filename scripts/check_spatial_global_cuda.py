@@ -25,11 +25,14 @@ SpatialOffsetSSM): exactness with a random offset s, bf16 with scan L = 64 in
 every block and non-zero offset_proj grads, 30,865,764 params, and fvcore
 +1,179,648 MACs (the 8 offset linears) over the no-gate baseline.
 --config offset-class checks global_source linear_class (s_l = W_l SiLU(y_emb),
-the same modules): the same checks and numbers.
+the same modules): the same checks and numbers. --config offset-class-bias adds
+offset_bias (s_l += b_l): 30,868,836 params, the same MACs (the add is
+elementwise), and the offset_bias.* grads checked with the generators'.
 
 Run (on GPU, from the repo root):
     PYTHONPATH=. python scripts/check_spatial_global_cuda.py --config full
-    (--config writeonly | offset-linear | offset-class; --skip-cost to stop after 2)
+    (--config writeonly | offset-linear | offset-class | offset-class-bias;
+     --skip-cost to stop after 2)
 """
 import argparse
 import copy
@@ -50,7 +53,7 @@ from scripts.evaluate import build_model
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", default="full", choices=("full", "writeonly", "offset-linear",
-                                                       "offset-class"))
+                                                       "offset-class", "offset-class-bias"))
 ap.add_argument("--skip-cost", action="store_true")
 args = ap.parse_args()
 
@@ -63,17 +66,19 @@ GLOBAL = {n: f"{CFG_DIR}/jit-s2-spatial-nogate-global-{n}.yaml"
           for n in ("full", "writeonly")}
 OFFSET = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-linear.yaml"
 OFFSET_CLASS = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-class.yaml"
-CONFIGS = dict(GLOBAL, **{"offset-linear": OFFSET, "offset-class": OFFSET_CLASS})
+OFFSET_CLASS_BIAS = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-class-bias.yaml"
+CONFIGS = dict(GLOBAL, **{"offset-linear": OFFSET, "offset-class": OFFSET_CLASS,
+                          "offset-class-bias": OFFSET_CLASS_BIAS})
 BASE = f"{CFG_DIR}/jit-s2-spatial-nogate.yaml"
 INCONTEXT = f"{CFG_DIR}/jit-s2-spatial-nogate-incontext-class3.yaml"
 PARAMS = {"full": 29_697_636, "writeonly": 29_694_948, "offset-linear": 30_865_764,
-          "offset-class": 30_865_764}
+          "offset-class": 30_865_764, "offset-class-bias": 30_868_836}
 # MACs over the baseline: the token rows' linears (no scan, no SASF) + the S
 # and G einsums (block 11: S only). The token read is elementwise (uncounted).
 # offset-linear / -class: the 8 offset linears W_l SiLU(c | y_emb), 8 x 384 x 384; the
 # add is elementwise.
 EST_DMACS = {"full": 95_797_248, "writeonly": 95_625_216, "offset-linear": 1_179_648,
-             "offset-class": 1_179_648}
+             "offset-class": 1_179_648, "offset-class-bias": 1_179_648}
 
 
 def set_scan(fn):
@@ -143,7 +148,7 @@ def recording(u, *a, **kw):
     return selective_scan_fn(u, *a, **kw)
 
 
-OFFSET_RUN = args.config in ("offset-linear", "offset-class")
+OFFSET_RUN = args.config in ("offset-linear", "offset-class", "offset-class-bias")
 MIXER_CLS = SpatialOffsetSSM if OFFSET_RUN else SpatialGlobalSSM
 terms_orig = MIXER_CLS.terms
 
@@ -173,7 +178,8 @@ finally:
     set_scan(selective_scan_fn)
     MIXER_CLS.terms = terms_orig
 if OFFSET_RUN:   # the offset generators (and, as a control, no token slots)
-    grads = {n: p.grad for n, p in m.named_parameters() if n.startswith("offset_proj.")}
+    grads = {n: p.grad for n, p in m.named_parameters()
+             if n.startswith(("offset_proj.", "offset_bias."))}
     assert not hasattr(m, "incontext_pos_embed") or m.in_context_len == 0
 else:
     grads = {"incontext_pos_embed": m.incontext_pos_embed.grad}

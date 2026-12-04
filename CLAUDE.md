@@ -641,6 +641,7 @@ exact because of the anchored recurrence:
 | `global_start` | default 4 | block the tokens join at, `[0, depth)` |
 | `global_readback` | `true` (default) \| `false` | `false` = write only: no G, no `alpha_ex`, tokens read S only |
 | `global_source` | `tokens` (default) \| `linear` \| `linear_class` | `linear`: no tokens, per-block offset `s_l = W_l SiLU(c)` (see below); `linear_class`: the same with `s_l = W_l SiLU(y_emb)`; both need `global_len: 0`, `global_readback: false` |
+| `offset_bias` | `false` (default) \| `true` | offset sources only: `s_l += b_l`, a zero-init (d_inner,) Parameter per block (see below) |
 | `d_state`, `gate`, `sasf_dilations`, `lpu`, `grad_checkpoint`, `ffn`, `norm` | as `spatial_mamba` | `d_state` must be 1 |
 
 **Reused vs new.**
@@ -803,6 +804,53 @@ trains that class-only offset from scratch.
 - the diagnostic's `time_frac` ≤ 1e-12.
 
 `check_spatial_global_cuda.py --config offset-class` is the GPU check.
+
+### Offset bias (`offset_bias: true`)
+
+A learned constant per block for either offset source:
+`s_l = g_l(input) + b_l`, with `g_l = offset_proj[k]` (`W_l SiLU(c)` or
+`W_l SiLU(y_emb)`).
+- **Parameter.** `b_l` is `offset_bias.{k}`, a raw (d_inner,) Parameter
+  (`nn.ParameterList`) per block `start … depth−1`.
+  - It is zero-init and draws no random numbers. It is registered last, so
+    every other weight, the key order and the RNG state equal the no-bias
+    model's at the same seed.
+  - It is 1-D, so `add_weight_decay` gives it no decay.
+  - `_anchor_sources` adds it to the generators' output in their dtype (fp32
+    or above). The anchor position, mixer and forward are unchanged.
+- **Init.** At zero-init the model is the no-gate model exactly.
+- **Guards.** It needs an offset source (with tokens it raises) and must be a bool.
+- **Cost.** +NB·d_inner params (Tiny-IN +3,072); ΔMACs unchanged (the add is
+  elementwise).
+- **Freeze.** The tables include `b_l`, because `capture_sources` records the
+  `s` each mixer receives. For `linear_class`, `all` = `b_l + mean_y W_l SiLU(y_emb)`
+  (== `class`), and `time` stays refused.
+- **Diagnostic.** `measure_spatial_global.py` adds the per-sample metric
+  `b_over_s = ‖b_l‖ / ‖s_l‖` (NaN for the token source and for offsets without
+  a bias).
+- **Signature.** `model_signature` carries `offset_bias`. A checkpoint saved
+  before the key matches only a config that leaves it false, so bias and no-bias
+  checkpoints refuse each other's configs.
+
+| Tiny-IN config | params | notebook (tag) |
+|---|---|---|
+| `jit-s2-spatial-nogate-offset-class-bias` (`linear_class` + bias) | 30,868,836 | `…-tinyin-nogate-offset-class-bias.ipynb` (`spatial-offsetbias-class`, RUN `exp_spatial_offsetbias_class`, `FREEZE_MODES = ["all"]`) |
+
+`tests/test_spatial_offset_bias_cpu.py` proves:
+- `offset_bias: false` is bit-identical to `5e83e4d` (pinned;
+  `OFFSET_BIAS_REFERENCE=<rev>` overrides) for `linear`, `linear_class` and
+  tokens, frozen forwards included;
+- the bias model at zero-init equals the no-gate model (`== 0`, same RNG, the
+  no-bias model's keys first);
+- `b_l` gets a `.grad` at init and a non-zero one after perturbing;
+- the bias model equals the no-bias model fed `s + b` (`== 0`);
+- the counts, the no-decay group and the guards;
+- the freeze tables equal naive float64 loops with `b_l` (and the
+  `linear_class` closed form);
+- both `build_model`s and the signatures, both ways;
+- `b_over_s`.
+
+`check_spatial_global_cuda.py --config offset-class-bias` is the GPU check.
 
 ### Freeze ablation (`set_global_freeze`, `evaluate.py --global_freeze all|class|time`)
 

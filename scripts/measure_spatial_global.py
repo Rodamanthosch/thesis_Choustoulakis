@@ -33,7 +33,11 @@ SpatialOffsetSSM receives (its anchor), so r_xe, s_norm, class_frac and
 time_frac compare directly with the token source; g_over_s and tok_read are
 NaN. The npz key S_mean then holds the mean s_l. global_source linear_class
 (s_l = W_l SiLU(y_emb)) is measured the same way; its offset has no t, so
-time_frac is ~0 (a sanity check, printed by main).
+time_frac is ~0 (a sanity check, printed by main). With offset_bias the
+offset is s_l = g_l(.) + b_l, and
+
+  b_over_s    ||b_l|| / ||s_l||: the share of the constant bias in the offset
+              (NaN for the token source and for offsets without a bias)
 
 Outputs in --out-dir:
   global_ratio.csv      block, t: each metric's mean / std / min / max over the
@@ -63,7 +67,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import torch
 
-PER_SAMPLE = ("r_xe", "g_over_s", "s_norm", "tok_read")
+PER_SAMPLE = ("r_xe", "g_over_s", "s_norm", "tok_read", "b_over_s")
 METRICS = PER_SAMPLE + ("class_frac", "time_frac")
 
 
@@ -128,10 +132,11 @@ def _ratio(num, den):
 
 
 @torch.no_grad()
-def block_metrics(mixer, x, H, W, s=None):
+def block_metrics(mixer, x, H, W, s=None, b=None):
     """Per-sample metrics of one global mixer call: {metric: (B,)}, S (B, d).
     SpatialGlobalSSM (token source): S is the token memory. SpatialOffsetSSM
-    (linear source): s is the offset it received, reported in S's place."""
+    (linear source): s is the offset it received, reported in S's place; b
+    (d,) is the block's offset bias b_l, or None."""
     from src.models.spatial_global import SpatialOffsetSSM
     linear = isinstance(mixer, SpatialOffsetSSM)
     t = mixer.terms(x, H, W, s) if linear else mixer.terms(x, H, W)
@@ -144,7 +149,9 @@ def block_metrics(mixer, x, H, W, s=None):
     S = (s.double() if linear else t["S"].double()[..., 0])            # (B, d)
     s_norm = S.norm(dim=-1)
     nan = torch.full_like(s_norm, float("nan"))
-    g_over_s, tok_read = nan, nan
+    g_over_s, tok_read, b_over_s = nan, nan, nan
+    if linear and b is not None:
+        b_over_s = _ratio(b.double().norm().expand_as(s_norm), s_norm)
     if not linear:
         if t["G"] is not None:
             g_over_s = _ratio(t["G"].double()[..., 0].norm(dim=-1), s_norm)
@@ -156,7 +163,7 @@ def block_metrics(mixer, x, H, W, s=None):
             den = (mixer.Ds.double()[None, :, None] * t["u_e"].double()).flatten(1).norm(dim=-1)
             tok_read = _ratio(num, den)
     return {"r_xe": _ratio(read, scan), "g_over_s": g_over_s, "s_norm": s_norm,
-            "tok_read": tok_read}, S
+            "tok_read": tok_read, "b_over_s": b_over_s}, S
 
 
 def _fraction(a, centre):
@@ -189,12 +196,14 @@ def measure(net, images, t_steps=11, batch_size=256, seed=0):
     noise = torch.randn(xs.shape, generator=torch.Generator().manual_seed(seed))
 
     current = {}
+    biases = getattr(net, "offset_bias", None)          # offset_bias: b_l per block
 
     def make_hook(j):
         def hook(mod, args):
             x, H, W = args[:3]
             if isinstance(mod, SpatialOffsetSSM):
-                current[j] = block_metrics(mod, x, H, W, s=args[3])
+                current[j] = block_metrics(mod, x, H, W, s=args[3],
+                                           b=None if biases is None else biases[j])
             elif x.shape[1] != H * W:
                 current[j] = block_metrics(mod, x, H, W)
         return hook

@@ -71,6 +71,11 @@ SiLU(y_emb) instead of SiLU(c): s_l = W_l SiLU(y_emb) depends on the class only
 Its "time" freeze is the identity and is refused; its "class" and "all" freezes
 both give mean_y s_l(y) (equal up to the rounding of the quadrature weights).
 
+offset_bias=True (either offset source) adds a learned per-block constant:
+s_l = g_l(input) + b_l, b_l = offset_bias[k] a raw (d_inner,) Parameter,
+zero-init (no random numbers), 1-D (no weight decay), added in the
+generator's dtype (fp32 or above). The freeze tables see s_l with b_l in it.
+
 Eval ablation set_global_freeze("all" | "class" | "time") replaces the image's
 anchor source (S_l for the tokens, s_l for the linear source) by an average of
 S_l(t, y): over t and the real classes, over the real classes at the sample's
@@ -279,7 +284,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
     global_source="linear" (with global_len 0) instead swaps those mixers for
     SpatialOffsetSSM and adds offset_proj[k] (zero-init W_l SiLU(c)); and
     global_source="linear_class" builds the same modules but feeds the
-    generators SiLU(y_emb) (class only). See the module docstring,
+    generators SiLU(y_emb) (class only). offset_bias=True (offset sources
+    only) adds offset_bias[k], a zero-init b_l: s_l = g_l(.) + b_l. See the module docstring,
     set_global_freeze for the eval ablation.
 
     spatial_mamba's other token / conditioning options are accepted only to be
@@ -315,6 +321,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         global_readback=True,          # False = "write only": no G, no alpha_ex
         global_source="tokens",        # "linear": no tokens, s_l = W_l SiLU(c) instead;
                                        # "linear_class": s_l = W_l SiLU(y_emb)
+        offset_bias=False,             # offset sources: s_l += b_l (zero-init, per block)
         # ── spatial_mamba options: accepted ONLY to be asserted off ──
         in_context_len=0,
         in_context_positions=None,
@@ -362,6 +369,11 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             assert global_readback is False, (
                 "global_source=%s has no tokens to read back: set "
                 "global_readback: false" % (global_source,))
+        assert isinstance(offset_bias, bool), (
+            "offset_bias must be true or false; got %r" % (offset_bias,))
+        assert not offset_bias or global_source in OFFSET_SOURCES, (
+            "offset_bias needs an offset source (global_source linear | linear_class); "
+            "got global_source=%r" % (global_source,))
         if global_len > 0 or global_source in OFFSET_SOURCES:
             assert isinstance(global_start, int) and not isinstance(global_start, bool) \
                 and 0 <= global_start < depth, (
@@ -384,6 +396,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         self.global_start = global_start
         self.global_readback = global_readback
         self.global_source = global_source
+        self.offset_bias_on = offset_bias
         self.global_freeze = None       # eval-only: see set_global_freeze
 
         if global_source in OFFSET_SOURCES:
@@ -403,6 +416,12 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             d_inner = int(expand * hidden_size)
             self.offset_proj = nn.ModuleList(
                 [CANGenerator(hidden_size, (d_inner,)) for _ in range(global_start, depth)])
+            if offset_bias:
+                # Raw zero Parameters, registered last: no random numbers, so
+                # every other weight, the key order and the RNG state equal
+                # the no-bias model's. 1-D: add_weight_decay skips them.
+                self.offset_bias = nn.ParameterList(
+                    [nn.Parameter(torch.zeros(d_inner)) for _ in range(global_start, depth)])
 
         if global_len > 0:
             # StructureAwareSSM.__init__ draws random numbers (x_proj, dt init);
@@ -433,14 +452,19 @@ class JiTSpatialGlobal(JiTSpatialMamba):
     def _anchor_sources(self, c, t, y, y_emb):
         """(B, n_blocks, d_inner) anchor sources for blocks global_start ..
         depth-1, or None (token source, not frozen: each block uses its own S).
-        linear: W_l SiLU(c); linear_class: W_l SiLU(y_emb), no t."""
+        linear: W_l SiLU(c); linear_class: W_l SiLU(y_emb), no t; + b_l with
+        offset_bias."""
         if self.global_freeze is not None:
             return self._frozen_sources(c, t, y)
         if self.global_source == "linear":
-            return torch.stack([g(c) for g in self.offset_proj], dim=1)
-        if self.global_source == "linear_class":
-            return torch.stack([g(y_emb) for g in self.offset_proj], dim=1)
-        return None
+            s = torch.stack([g(c) for g in self.offset_proj], dim=1)
+        elif self.global_source == "linear_class":
+            s = torch.stack([g(y_emb) for g in self.offset_proj], dim=1)
+        else:
+            return None
+        if self.offset_bias_on:
+            s = s + torch.stack(list(self.offset_bias)).to(s.dtype)       # (B, nb, d)
+        return s
 
     def forward(self, x, t, y):
         """x: (B, C, H, W) | t: (B,) | y: (B,) -> (B, C, H, W). The token source

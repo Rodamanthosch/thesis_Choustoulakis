@@ -24,10 +24,12 @@ added to the states before SASF.
 SpatialOffsetSSM): exactness with a random offset s, bf16 with scan L = 64 in
 every block and non-zero offset_proj grads, 30,865,764 params, and fvcore
 +1,179,648 MACs (the 8 offset linears) over the no-gate baseline.
+--config offset-class checks global_source linear_class (s_l = W_l SiLU(y_emb),
+the same modules): the same checks and numbers.
 
 Run (on GPU, from the repo root):
     PYTHONPATH=. python scripts/check_spatial_global_cuda.py --config full
-    (--config writeonly | offset-linear; --skip-cost to stop after 2)
+    (--config writeonly | offset-linear | offset-class; --skip-cost to stop after 2)
 """
 import argparse
 import copy
@@ -47,7 +49,8 @@ from src.models.spatial_global import SpatialGlobalSSM, SpatialOffsetSSM
 from scripts.evaluate import build_model
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--config", default="full", choices=("full", "writeonly", "offset-linear"))
+ap.add_argument("--config", default="full", choices=("full", "writeonly", "offset-linear",
+                                                       "offset-class"))
 ap.add_argument("--skip-cost", action="store_true")
 args = ap.parse_args()
 
@@ -59,14 +62,18 @@ CFG_DIR = "configs/tiny_imagenet"
 GLOBAL = {n: f"{CFG_DIR}/jit-s2-spatial-nogate-global-{n}.yaml"
           for n in ("full", "writeonly")}
 OFFSET = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-linear.yaml"
-CONFIGS = dict(GLOBAL, **{"offset-linear": OFFSET})
+OFFSET_CLASS = f"{CFG_DIR}/jit-s2-spatial-nogate-offset-class.yaml"
+CONFIGS = dict(GLOBAL, **{"offset-linear": OFFSET, "offset-class": OFFSET_CLASS})
 BASE = f"{CFG_DIR}/jit-s2-spatial-nogate.yaml"
 INCONTEXT = f"{CFG_DIR}/jit-s2-spatial-nogate-incontext-class3.yaml"
-PARAMS = {"full": 29_697_636, "writeonly": 29_694_948, "offset-linear": 30_865_764}
+PARAMS = {"full": 29_697_636, "writeonly": 29_694_948, "offset-linear": 30_865_764,
+          "offset-class": 30_865_764}
 # MACs over the baseline: the token rows' linears (no scan, no SASF) + the S
 # and G einsums (block 11: S only). The token read is elementwise (uncounted).
-# offset-linear: the 8 offset linears W_l SiLU(c), 8 x 384 x 384; the add is elementwise.
-EST_DMACS = {"full": 95_797_248, "writeonly": 95_625_216, "offset-linear": 1_179_648}
+# offset-linear / -class: the 8 offset linears W_l SiLU(c | y_emb), 8 x 384 x 384; the
+# add is elementwise.
+EST_DMACS = {"full": 95_797_248, "writeonly": 95_625_216, "offset-linear": 1_179_648,
+             "offset-class": 1_179_648}
 
 
 def set_scan(fn):
@@ -136,7 +143,7 @@ def recording(u, *a, **kw):
     return selective_scan_fn(u, *a, **kw)
 
 
-OFFSET_RUN = args.config == "offset-linear"
+OFFSET_RUN = args.config in ("offset-linear", "offset-class")
 MIXER_CLS = SpatialOffsetSSM if OFFSET_RUN else SpatialGlobalSSM
 terms_orig = MIXER_CLS.terms
 

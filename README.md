@@ -139,7 +139,8 @@ python scripts/run_experiment.py --config configs/tiny_imagenet/jit-s2-spatial-n
 
 Both M = 8 runs reach FID 91.07 (no-gate base 93.95). The token-side gains never moved from 1, so what reaches the image is each block's memory `S_l`, a state offset that depends on (t, y) only. Two follow-ups test that:
 
-- **Token-free control** (`global_source: linear`, `jit-s2-spatial-nogate-offset-linear.yaml`). There are no tokens; each block 4–11 adds `s_l = W_l SiLU(c)` (c = the adaLN vector, `W_l` zero-init) where the tokens add `α ⊙ S`: `h = SASF(x + s_l)`. At init it is the no-gate model exactly; 30,865,764 params.
+- **Token-free control** (`global_source: linear`, `jit-s2-spatial-nogate-offset-linear.yaml`). There are no tokens; each block 4–11 adds `s_l = W_l SiLU(c)` (c = the adaLN vector, `W_l` zero-init) where the tokens add `α ⊙ S`: `h = SASF(x + s_l)`. At init it is the no-gate model exactly; 30,865,764 params. It reaches FID 96.44.
+- **Class-only offset** (`global_source: linear_class`, `jit-s2-spatial-nogate-offset-class.yaml`). The same model with `s_l = W_l SiLU(y_emb)`: the offset depends on the class only, and t reaches the model through adaLN alone. The motivation is that `--global_freeze time` on the linear checkpoint, which removes the offset's time dependence after training, reaches 86.47. Same 30,865,764 params. Its `time` freeze is the identity (refused), and `class` equals `all`.
 - **Freeze ablation** (`evaluate.py --global_freeze all|class|time`, write-only or linear source). On the same checkpoint, `S_l(t, y)` is replaced by its average over t and class (`all`), over the class at the sample's t (`class`), or over t for the sample's class (`time`), the way `--can_freeze` does for CAN.
 
 ```bash

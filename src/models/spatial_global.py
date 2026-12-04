@@ -64,6 +64,13 @@ W_l zero-init, no bias: spatial_mamba's CANGenerator) where the token path adds
 a_xe * S, i.e. h = SASF(x + s_l) (SpatialOffsetSSM). At zero-init it computes
 the no-gate JiTSpatialMamba function exactly.
 
+global_source="linear_class" is the same model (same SpatialOffsetSSM, same
+zero-init generators, same blocks and parameters) with the generator fed
+SiLU(y_emb) instead of SiLU(c): s_l = W_l SiLU(y_emb) depends on the class only
+(the null class uses y_emb(null)); t reaches the model through adaLN alone.
+Its "time" freeze is the identity and is refused; its "class" and "all" freezes
+both give mean_y s_l(y) (equal up to the rounding of the quadrature weights).
+
 Eval ablation set_global_freeze("all" | "class" | "time") replaces the image's
 anchor source (S_l for the tokens, s_l for the linear source) by an average of
 S_l(t, y): over t and the real classes, over the real classes at the sample's
@@ -86,7 +93,8 @@ from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 from src.models.spatial_mamba import (StructureAwareSSM, JiTSpatialMamba, CANGenerator,
                                      CAN_FREEZE_MODES, logit_normal_nodes)
 
-GLOBAL_SOURCES = ("tokens", "linear")
+GLOBAL_SOURCES = ("tokens", "linear", "linear_class")
+OFFSET_SOURCES = ("linear", "linear_class")     # token-free: SpatialOffsetSSM + offset_proj
 GLOBAL_FREEZE_MODES = CAN_FREEZE_MODES          # ("all", "class", "time")
 
 
@@ -207,8 +215,8 @@ class SpatialGlobalSSM(StructureAwareSSM):
 class SpatialOffsetSSM(StructureAwareSSM):
     """StructureAwareSSM (d_state 1, no tokens) whose scan states are offset by
     a per-sample vector s (B, d_inner) BEFORE SASF: h = SASF(x + s), y = C h +
-    D u. The token-free control of global_source="linear": s = W_l SiLU(c) is
-    computed by the model and arrives through the block's `can` slot. Same
+    D u. The token-free control of global_source="linear" / "linear_class":
+    s = W_l SiLU(c) (resp. W_l SiLU(y_emb)) is computed by the model and arrives through the block's `can` slot. Same
     parameters as StructureAwareSSM; s = 0 is StructureAwareSSM.forward
     exactly (the same operations, plus + 0)."""
     def __init__(self, d_model, d_conv=3, expand=1, gate=True, dilations=(1, 3, 5),
@@ -269,8 +277,10 @@ class JiTSpatialGlobal(JiTSpatialMamba):
     seed. global_len=0 is JiTSpatialMamba's baseline, unchanged.
 
     global_source="linear" (with global_len 0) instead swaps those mixers for
-    SpatialOffsetSSM and adds offset_proj[k] (zero-init W_l SiLU(c)); see the
-    module docstring, set_global_freeze for the eval ablation.
+    SpatialOffsetSSM and adds offset_proj[k] (zero-init W_l SiLU(c)); and
+    global_source="linear_class" builds the same modules but feeds the
+    generators SiLU(y_emb) (class only). See the module docstring,
+    set_global_freeze for the eval ablation.
 
     spatial_mamba's other token / conditioning options are accepted only to be
     asserted off, so a config that sets one fails loudly instead of being
@@ -303,7 +313,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         global_len=8,                  # M; 0 = the JiTSpatialMamba baseline
         global_start=4,                # block the tokens join at
         global_readback=True,          # False = "write only": no G, no alpha_ex
-        global_source="tokens",        # "linear": no tokens, s_l = W_l SiLU(c) instead
+        global_source="tokens",        # "linear": no tokens, s_l = W_l SiLU(c) instead;
+                                       # "linear_class": s_l = W_l SiLU(y_emb)
         # ── spatial_mamba options: accepted ONLY to be asserted off ──
         in_context_len=0,
         in_context_positions=None,
@@ -344,14 +355,14 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             "global_readback must be true or false; got %r" % (global_readback,))
         assert global_source in GLOBAL_SOURCES, "Unknown global_source=%r (use %s)" % (
             global_source, " | ".join(GLOBAL_SOURCES))
-        if global_source == "linear":
+        if global_source in OFFSET_SOURCES:
             assert global_len == 0, (
-                "global_source=linear has no condition tokens: set global_len: 0 "
-                "(got %r)" % (global_len,))
+                "global_source=%s has no condition tokens: set global_len: 0 "
+                "(got %r)" % (global_source, global_len))
             assert global_readback is False, (
-                "global_source=linear has no tokens to read back: set "
-                "global_readback: false")
-        if global_len > 0 or global_source == "linear":
+                "global_source=%s has no tokens to read back: set "
+                "global_readback: false" % (global_source,))
+        if global_len > 0 or global_source in OFFSET_SOURCES:
             assert isinstance(global_start, int) and not isinstance(global_start, bool) \
                 and 0 <= global_start < depth, (
                     "global_start must be a block index in [0, %d); got %r"
@@ -375,7 +386,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         self.global_source = global_source
         self.global_freeze = None       # eval-only: see set_global_freeze
 
-        if global_source == "linear":
+        if global_source in OFFSET_SOURCES:
             # Same fork as the token path: the shared weights and the RNG state
             # after construction equal the no-gate baseline's at the same seed.
             # The offset generators are raw zero Parameters: no random numbers.
@@ -419,13 +430,16 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             return []
         return [b.mixer for b in self.blocks[self.global_start:]]
 
-    def _anchor_sources(self, c, t, y):
+    def _anchor_sources(self, c, t, y, y_emb):
         """(B, n_blocks, d_inner) anchor sources for blocks global_start ..
-        depth-1, or None (token source, not frozen: each block uses its own S)."""
+        depth-1, or None (token source, not frozen: each block uses its own S).
+        linear: W_l SiLU(c); linear_class: W_l SiLU(y_emb), no t."""
         if self.global_freeze is not None:
             return self._frozen_sources(c, t, y)
         if self.global_source == "linear":
             return torch.stack([g(c) for g in self.offset_proj], dim=1)
+        if self.global_source == "linear_class":
+            return torch.stack([g(y_emb) for g in self.offset_proj], dim=1)
         return None
 
     def forward(self, x, t, y):
@@ -439,12 +453,12 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         """JiTSpatialMamba.forward's loop (class-token insertion / strip for the
         token source; no aux tokens or CAN, both asserted off) with block i >=
         global_start given sources[:, i - global_start] in its can slot.
-        sources None: _anchor_sources(c, t, y)."""
+        sources None: _anchor_sources(c, t, y, y_emb)."""
         t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y)
         c = t_emb + y_emb
         if sources is None:
-            sources = self._anchor_sources(c, t, y)
+            sources = self._anchor_sources(c, t, y, y_emb)
 
         x = self.x_embedder(x)
         x = x + self.pos_embed
@@ -523,15 +537,22 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         the num_classes real classes, null excluded (set_can_freeze's
         conventions). For the token source only the image anchor is frozen;
         the token stream runs unchanged. Requires S_l to be a function of
-        (t, y): the linear source, or the token source in write-only mode.
+        (t, y): the linear sources, or the token source in write-only mode.
         The tables are built from the CURRENT weights: call this after an EMA
         swap; a forward on weights changed in place since then raises.
+
+        linear_class: s_l(t, y) = s_l(y), so "time" is the identity and is
+        refused (evaluate without a freeze instead), and "class" == "all"
+        (both mean_y s_l(y), up to the rounding of the quadrature weights).
         """
         if mode is None:
             self.global_freeze = None
             return
         assert mode in GLOBAL_FREEZE_MODES, "Unknown global freeze mode %r (use %s)" % (
             mode, " | ".join(GLOBAL_FREEZE_MODES))
+        assert not (self.global_source == "linear_class" and mode == "time"), (
+            "global_source=linear_class: s_l = W_l SiLU(y_emb) does not depend on t, "
+            "so the time freeze is the identity; evaluate without --global_freeze")
         if self.global_source == "tokens":
             assert self.global_len > 0, "global_len 0: there is no memory to freeze"
             assert not self.global_readback, (

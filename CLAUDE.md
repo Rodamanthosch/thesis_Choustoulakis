@@ -640,7 +640,7 @@ exact because of the anchored recurrence:
 | `global_len` | default 8 | M tokens; `0` builds `JiTSpatialMamba`'s baseline exactly |
 | `global_start` | default 4 | block the tokens join at, `[0, depth)` |
 | `global_readback` | `true` (default) \| `false` | `false` = write only: no G, no `alpha_ex`, tokens read S only |
-| `global_source` | `tokens` (default) \| `linear` | `linear`: no tokens, per-block offset `s_l = W_l SiLU(c)` (see below); needs `global_len: 0`, `global_readback: false` |
+| `global_source` | `tokens` (default) \| `linear` \| `linear_class` | `linear`: no tokens, per-block offset `s_l = W_l SiLU(c)` (see below); `linear_class`: the same with `s_l = W_l SiLU(y_emb)`; both need `global_len: 0`, `global_readback: false` |
 | `d_state`, `gate`, `sasf_dilations`, `lpu`, `grad_checkpoint`, `ffn`, `norm` | as `spatial_mamba` | `d_state` must be 1 |
 
 **Reused vs new.**
@@ -709,7 +709,7 @@ resume only from paths containing that tag (`spatial-global-…`).
 - counts and no decay, no dead parameters, strict loading, guards, grad
   checkpointing and both `build_model`s.
 
-`scripts/check_spatial_global_cuda.py --config full|writeonly|offset-linear` is the
+`scripts/check_spatial_global_cuda.py --config full|writeonly|offset-linear|offset-class` is the
 GPU check: kernel vs ref, bf16, it/s, peak memory and fvcore ΔMACs (within 2 %)
 vs the no-gate and in-context class3 runs. `scripts/measure_spatial_global.py`
 is the diagnostic, per block over t and class (for the linear source S is
@@ -756,6 +756,54 @@ length is H·W in every block.
 |---|---|---|
 | `jit-s2-spatial-nogate-offset-linear` | 30,865,764 | `…-tinyin-nogate-offset-linear.ipynb` (`spatial-offset-linear`) |
 
+### Class-only offset (`global_source: linear_class`)
+
+**Measured, linear.** `jit-s2-spatial-nogate-offset-linear` reaches FID 96.44.
+With `--global_freeze time` on the same checkpoint (s_l replaced by its
+training-density time average per class) it reaches 86.47. `linear_class`
+trains that class-only offset from scratch.
+- **Model.** Identical to `linear`: same `SpatialOffsetSSM`, anchor before SASF,
+  zero-init `offset_proj` generators, blocks `start … depth−1`, `fork_rng`, and
+  parameter names and count (30,865,764). The only difference is the
+  generator's input: `s_l = W_l SiLU(y_emb)` instead of `W_l SiLU(t_emb + y_emb)`.
+  - `_anchor_sources` receives the `y_emb` the forward already computed. The
+    null class is `y_emb(null)`: label drop is external.
+  - t reaches the model through adaLN only, exactly as before.
+  - The two sources' checkpoints load into each other on shapes. Only
+    `model_signature`'s `global_source` tells them apart, so each refuses the
+    other.
+- **Freeze.** `s_l(t, y) = s_l(y)`, so:
+  - `time` is the identity. `set_global_freeze` refuses it, and so does
+    `evaluate.py`, before any work;
+  - `class` equals `all`: both are `mean_y s_l(y)`, one vector per block, up to
+    the rounding of the quadrature weights;
+  - the notebook runs `FREEZE_MODES = ["all"]` only.
+- **Diagnostic.** `measure_spatial_global.py` handles it like `linear`; its
+  `time_frac` is ~0, and `main` prints it as a sanity line.
+
+| Tiny-IN config | params | notebook (tag) |
+|---|---|---|
+| `jit-s2-spatial-nogate-offset-class` | 30,865,764 | `…-tinyin-nogate-offset-class.ipynb` (`spatial-offset-class`) |
+
+`tests/test_spatial_offset_class_cpu.py` proves:
+- `tokens` (full / write-only / M 0 / gate on) and `linear` are bit-identical to
+  `cf2c2b1` (pinned; `OFFSET_CLASS_REFERENCE=<rev>` overrides), `linear`'s
+  three frozen forwards included;
+- `linear_class` at zero-init equals the no-gate model (`== 0`, same RNG,
+  weights transplanted);
+- s_l is identical for the same y at another t and on another image (`== 0`),
+  and equals `offset_proj_k(SiLU(y_emb))` and `capture_sources`, while `linear`
+  with the same weights moves with t;
+- with the same s, the mixers and `_forward_global` equal `linear`'s (`== 0`);
+- no dead parameters, the count, the guards;
+- the freeze: `time` raises, the `all` / `class` tables and forwards equal naive
+  float64 loops, and class == all;
+- both `build_model`s, and the signatures (`linear` ↔ `linear_class` and a
+  signature without `global_source` refused);
+- the diagnostic's `time_frac` ≤ 1e-12.
+
+`check_spatial_global_cuda.py --config offset-class` is the GPU check.
+
 ### Freeze ablation (`set_global_freeze`, `evaluate.py --global_freeze all|class|time`)
 
 It mirrors `set_can_freeze`. Each global block's **image anchor source**
@@ -767,9 +815,10 @@ S_l(t, y) (S for the tokens, s_l for the linear source) is replaced by:
 `E_t` and `mean_y` are as for CAN (`logit_normal_nodes`, 64 nodes; the real
 classes, null excluded).
 
-- **Defined only** where S_l is a function of (t, y): the linear source, or
+- **Defined only** where S_l is a function of (t, y): the linear sources, or
   tokens with `global_readback: false`. In full mode S reads the image through
-  G, so `set_global_freeze` raises.
+  G, so `set_global_freeze` raises. For `linear_class`, `time` raises (it is
+  the identity) and `class` == `all` (see above).
 - **Image anchor only.** For tokens only the anchor is replaced
   (`terms(S_img=…)`); the token stream keeps its own S.
 - **Capture.** `capture_sources(t, y)` runs the model's own forward on a zero

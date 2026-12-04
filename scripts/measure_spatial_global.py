@@ -31,7 +31,9 @@ At d_state 1 S is one value per channel (rank 1), so no rank is reported.
 global_source linear (no tokens): S is the offset s_l = W_l SiLU(c) each
 SpatialOffsetSSM receives (its anchor), so r_xe, s_norm, class_frac and
 time_frac compare directly with the token source; g_over_s and tok_read are
-NaN. The npz key S_mean then holds the mean s_l.
+NaN. The npz key S_mean then holds the mean s_l. global_source linear_class
+(s_l = W_l SiLU(y_emb)) is measured the same way; its offset has no t, so
+time_frac is ~0 (a sanity check, printed by main).
 
 Outputs in --out-dir:
   global_ratio.csv      block, t: each metric's mean / std / min / max over the
@@ -305,6 +307,9 @@ def main():
     summary = write_reports(res, args.out_dir, net.num_classes, meta)
     print(f"{cfg['experiment']['name']}  epoch {meta.get('epoch')}  EMA {args.ema}")
     print_summary(summary)
+    if meta["global_source"] == "linear_class":   # s_l = W_l SiLU(y_emb): no t
+        print(f"\nlinear_class sanity: max time_frac = {np.nanmax(res['time_frac']):.2e} "
+              f"(the offset does not depend on t; expect ~0)")
     print(f"\nwritten to {args.out_dir}")
 
 

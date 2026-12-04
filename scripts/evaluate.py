@@ -291,7 +291,8 @@ def main():
                              "S_l(t, y) by an average on the same checkpoint -- all: over t "
                              "(training density) and the real classes; class: over the real "
                              "classes at the sample's t; time: over t for the sample's class. "
-                             "Eval ablation.")
+                             "global_source linear_class (s_l has no t): time is the identity "
+                             "and is refused, class == all. Eval ablation.")
     parser.add_argument("--grid", type=int, default=64,
                         help="Also save grid.png in out_dir: this many of the generated "
                              "samples, evenly spaced over the label order (0 = off). The "
@@ -403,6 +404,10 @@ def main():
         results["can_freeze"] = {"mode": args.can_freeze, "sites": args.can_freeze_sites}
     if args.global_freeze:   # applied inside the EMA swap below (tables read the weights)
         assert hasattr(net, "set_global_freeze"), "--global_freeze needs a spatial_global model"
+        assert not (args.global_freeze == "time"
+                    and getattr(net, "global_source", None) == "linear_class"), (
+            "global_source linear_class: s_l does not depend on t, so --global_freeze time "
+            "is the identity; evaluate without --global_freeze")
         results["global_freeze"] = {"mode": args.global_freeze}
 
     # ── 1. Complexity (MACs, params, throughput) ──────────────────────────────

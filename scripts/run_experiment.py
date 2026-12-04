@@ -219,6 +219,7 @@ def build_model(cfg):
             register_ca_width=m.get("register_ca_width", 256),
             register_ca_heads=m.get("register_ca_heads", 4),
             register_lpu=m.get("register_lpu", "legacy"),
+            time_embed=m.get("time_embed", "sinusoidal"),
         )
     elif arch == "vmamba2":
         from src.models.vmamba2 import JiTVMamba2
@@ -273,6 +274,7 @@ def build_model(cfg):
             global_readback=m.get("global_readback", True),
             global_source=m.get("global_source", "tokens"),
             offset_bias=m.get("offset_bias", False),
+            time_embed=m.get("time_embed", "sinusoidal"),
             # spatial_mamba options: passed only so JiTSpatialGlobal can assert them off
             in_context_len=m.get("in_context_len", 0),
             in_context_positions=m.get("in_context_positions", None),

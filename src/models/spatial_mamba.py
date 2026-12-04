@@ -57,6 +57,7 @@ from src.primitives import (
     TimestepEmbedder, LabelEmbedder,
     BottleneckPatchEmbed, FinalLayer, modulate, _dwconv_tokens,
     NORMS, convert_rmsnorm_to_derf, ssm_rms_norm,
+    TIME_EMBEDS, FNOTimestepEmbedder,
 )
 from src.feature_rope import apply_feature_rope, validate_feature_rope
 from src.models.vmamba import FFN_CLASSES
@@ -729,6 +730,12 @@ class JiTSpatialMamba(nn.Module):
     is the matched no-CA control). The register path also skips the last
     block's FFN on R (dead: stripped right after), output-identical. Defaults
     ("none", "legacy") are the previous model byte-for-byte.
+
+    Time embedder (time_embed): "sinusoidal" is DiT's sinusoid + MLP; "fno" is
+    MPDiT's FNO time embedding (FNOTimestepEmbedder, src/primitives.py), run in
+    fp32 with autocast off. Only t_embedder changes (c = t_emb + y_emb as
+    before), and every other weight equals the sinusoidal model's at the same
+    seed (the FNO is swapped in under fork_rng after the init).
     """
     def __init__(
         self,
@@ -799,8 +806,15 @@ class JiTSpatialMamba(nn.Module):
         #   "legacy" -> registers get the LPUs' centre tap (in-context tokens as
         #   before) | "skip" -> registers bypass both LPUs (required by the CA modes)
         register_lpu: str = "legacy",
+        # Time embedder (orthogonal modifier; see FNOTimestepEmbedder in
+        # src/primitives.py): "sinusoidal" -> DiT's sinusoid + MLP, the model
+        # above byte-for-byte | "fno" -> MPDiT's FNO time embedding
+        time_embed: str = "sinusoidal",
     ):
         super().__init__()
+        assert time_embed in TIME_EMBEDS, (
+            "Unknown time_embed=%r (use %s)" % (time_embed, " | ".join(TIME_EMBEDS)))
+        self.time_embed = time_embed
         validate_feature_rope(feature_rope, feature_rope_theta, int(expand * hidden_size))
         assert register_ca_mode in REGISTER_CA_MODES, (
             "Unknown register_ca_mode=%r (use %s)"
@@ -983,6 +997,24 @@ class JiTSpatialMamba(nn.Module):
         if norm == "derf":
             convert_rmsnorm_to_derf(self, derf_alpha_init)
 
+        if time_embed == "fno":
+            # MPDiT's FNO replaces the sinusoidal embedder built above. That one
+            # was built and initialised exactly as in the baseline: it draws
+            # random numbers at construction (it is the first module), in the
+            # xavier pass (the first subtree apply() visits) and in its std-0.02
+            # init. So every other weight and the RNG state after construction
+            # equal the baseline's at the same seed; the FNO is built and
+            # initialised under fork_rng and swapped in (same _modules slot, so
+            # the t_embedder.* keys stay first). Init as MPDiT's model: randn
+            # spectral weights and PyTorch-default Conv1d at construction, then
+            # its _basic_init (xavier, zero bias) on fc0 / fc1; no std-0.02.
+            with torch.random.fork_rng(devices=[]):
+                fno = FNOTimestepEmbedder(hidden_size, modes=16, width=32)
+                for lin in (fno.fc0, fno.fc1):
+                    nn.init.xavier_uniform_(lin.weight)
+                    nn.init.constant_(lin.bias, 0)
+            self.t_embedder = fno.to(self.pos_embed.device)
+
     def initialize_weights(self):
         # Register cross-attention Linears are initialised last (below), so the
         # xavier draws of every other Linear are the no-CA model's.
@@ -1011,8 +1043,9 @@ class JiTSpatialMamba(nn.Module):
 
         # Embeddings
         nn.init.normal_(self.y_embedder.embedding_table.weight, std=0.02)
-        nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
-        nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
+        if isinstance(self.t_embedder, TimestepEmbedder):   # not MPDiT's FNO
+            nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
+            nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
 
         # ConvGLU: TransNeXt's depthwise init, as in JiTVMamba.
         if self.ffn == "convglu":

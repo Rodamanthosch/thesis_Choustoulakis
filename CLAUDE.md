@@ -548,6 +548,73 @@ It also analyses the **time component** `T(t) = mean_y dK(t, ·) − m` per site
 
 Means over t are ratios of `E_t` energies. The script is self-contained. `evaluate.py --grid N` (default 64) saves `grid.png`: every (n_samples/N)-th sample. The sampler is deterministic given its starting noise, so two evals with the same seed, batch size and n_samples (plain vs `--can_freeze`) compare image for image. The notebook `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-can.ipynb` runs it after eval, followed by the three `--can_freeze` FID evals.
 
+## FNO time embedding (`time_embed`, `spatial_mamba`)
+
+MPDiT's FNO time embedding (Dao & Metaxas, arXiv 2603.26357). The source is the official `quandao10/MPDiT@258ebda7`, `models/mpdit.py` (= Algorithms 1–2 of the appendix).
+
+**Port.** `SpectralConv1d` and `FNOTimestepEmbedder` are copied **verbatim** into `src/primitives.py`.
+- **Forward.** `grid = linspace(-1, 1, 32) + t` (the 32 is hard-coded), then `fc0` Linear(1, 32), then three pairs of `SpectralConv1d(32, 32, modes 16)` + `Conv1d(32, 32, 1)` with GELU after the first two, then the mean over the grid, then `fc1` Linear(32, hidden_size).
+- **The one change.** `forward` wraps their forward (`_forward_mpdit`, unchanged) with **autocast off**, in the weights' dtype. So under bf16 training the whole embedder runs in fp32 and returns fp32, as MPDiT trains. In fp32 the wrapper is a no-op.
+- **t.** Passed unchanged. Ours has t = 1 clean and theirs t = 1 noise; the embedder is learned, so there is no flip.
+
+A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` changes: `c = t_emb + y_emb` and everything downstream are unchanged. `JiTSpatialGlobal` takes it and passes it to `JiTSpatialMamba.__init__`; there are no configs for it.
+
+| `model:` key | values | meaning |
+|---|---|---|
+| `time_embed` | `sinusoidal` (default) \| `fno` | DiT's sinusoid + MLP (246,528 params at D = 384), byte-for-byte the previous model \| MPDiT's FNO (114,208) |
+
+**Init and RNG.**
+- The baseline `TimestepEmbedder` draws random numbers at three points:
+  - at construction (it is the first module);
+  - in the `_basic_init` xavier pass (the first subtree `apply` visits);
+  - in its std-0.02 init.
+  Building the FNO in its place would therefore shift every later draw.
+- So `JiTSpatialMamba.__init__` builds and initialises the sinusoidal model as before. At the very end (after Derf) it builds the FNO under `fork_rng` and swaps it in.
+  - Every other weight and the RNG state after construction equal the sinusoidal model's at the same seed.
+  - The `t_embedder.*` keys keep their place in the `state_dict`.
+- The FNO init is MPDiT's model's:
+  - `torch.randn` spectral weights, unscaled;
+  - a PyTorch-default `Conv1d`;
+  - xavier and zero bias on `fc0` / `fc1` (their `_basic_init`);
+  - **not** the std-0.02 init. `initialize_weights` applies that only to a `TimestepEmbedder`.
+
+**Measured and structural facts.**
+- **At init** (Tiny-IN, seed 42, 101 values of t): `‖t_emb‖` ≈ 164 (130–219) against `‖y_emb‖` ≈ 0.39, a ratio of ≈ 418. The sinusoidal embedder gives ≈ 0.88 (ratio 2.3). `c` is almost all time at the start.
+- **Inert parameters.** MPDiT's own design gives **exactly zero gradient** to 33,792 of the FNO's 114,208 parameters; the official class gives the same zeros.
+  - Each spectral layer's DC imaginary weights: a real signal's DC mode is real, and `irfft` ignores its imaginary part.
+  - `conv2` beyond its real DC mode (`weights_real[..., 1:]`, all of `weights_imag`): the grid mean after it keeps only its DC output.
+  - They still count in the params, and they have a `.grad` (zeros), so DDP is fine.
+
+| Tiny-IN config under `configs/tiny_imagenet/` | params |
+|---|---|
+| `jit-s2-spatial-nogate-fno-time` (no-gate + `time_embed: fno`) | 29,553,796 (29,686,116 − 246,528 + 114,208) |
+
+The notebook `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-fno-time.ipynb` (RUN `exp_spatial_fnotime`, TAG `spatial-fnotime`) does three things:
+- runs the CPU test and the GPU check;
+- trains for 100 epochs and runs the plain FID eval;
+- prints `scripts/fno_time_norms.py` on the EMA1 weights.
+
+`fno_time_norms.py::time_norm_stats` reports:
+- the mean / min / max of `‖t_emb‖` over 101 values of t in [0, 1];
+- the mean `‖y_emb‖` over the real classes;
+- their ratio.
+
+Test D prints the same numbers at init. Its CLI loads a checkpoint the way `evaluate.py` does: `Denoiser`, `load_checkpoint`, `check_model_signature`, `swap_ema`.
+
+`tests/test_fno_time_cpu.py` proves:
+- `sinusoidal` is bit-identical to commit `73c8c58` (pinned; `FNO_TIME_REFERENCE=<rev>` overrides);
+- the FNO model has the same RNG and every weight outside `t_embedder`;
+- the embedder equals a verbatim copy of the official class (`max|diff| == 0`, fp32, same weights from the same seed);
+- under bf16 autocast:
+  - the embedder returns fp32, and its output equals the official one;
+  - the model has a finite forward and backward;
+  - the grads are non-zero on every live entry and exactly 0 on the inert ones;
+- both builders give the same model and the 29,553,796 count;
+- a baseline `state_dict` and signature are refused (both ways, legacy included);
+- `spatial_global` passes the flag through.
+
+`scripts/check_fno_time_cuda.py` is the GPU check: cuFFT under bf16 against the CPU, batch 128 fwd + bwd, it/s and memory against `jit-s2-spatial-nogate`. fvcore does not count `rfft` / `irfft`; the embedder is ~308K MACs per image (MLP: 246K).
+
 ## JiT-S2-VMamba + SASF (`model: vmamba_sasf`)
 
 `src/models/vmamba_sasf.py` is a **separate model** built from `vmamba.py`
@@ -917,7 +984,9 @@ the EMA swap) have no training counterpart. Both entry points check the checkpoi
 `model_signature` (see the register cross-attention section), so a config that
 builds another architecture is refused instead of loading on matching shapes. A
 key missing from a saved signature (a constructor argument added later) matches
-when the config leaves it at the class default.
+when the config leaves it at the class default. `time_embed` is wired in both
+`build_model`s for `spatial_mamba` and `spatial_global`; `scripts/fno_time_norms.py`
+builds through `evaluate.py::build_model`.
 `scripts/profile_model.py` passes only `feature_rope`, `a_tie`, `bc_rope` and `scan_paths` through for vmamba (not `aux_tokens`) and no conditioning flags
 at all, and does not build `spatial_mamba` or `spatial_global`; complexity numbers come from `evaluate.py::build_model` via
 `notebooks/tiny_imagenet/jit-s2-vmamba-tinyin-complexity.ipynb`.

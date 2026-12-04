@@ -149,6 +149,21 @@ python scripts/evaluate.py --config configs/tiny_imagenet/jit-s2-spatial-nogate-
     --checkpoint OUT/checkpoint-last.pt --global_freeze class
 ```
 
+### FNO time embedding (`time_embed: fno`, `spatial_mamba`)
+
+MPDiT's time embedder (Dao & Metaxas, arXiv 2603.26357), ported verbatim from the official code (`quandao10/MPDiT@258ebda7`) into `src/primitives.py`. It replaces DiT's sinusoid + MLP with a small Fourier Neural Operator:
+
+- the grid `linspace(-1, 1, 32) + t` is lifted to 32 channels;
+- three spectral layers follow (16 modes, each plus a 1×1 conv);
+- the result is averaged over the grid and projected to `hidden_size`.
+
+Only `t_embedder` changes: `c = t_emb + y_emb` and everything downstream are unchanged. It is a modifier that combines with any `spatial_mamba` / `spatial_global` option.
+
+- **Precision.** The embedder runs in fp32 with autocast off, as MPDiT trains in fp32.
+- **Init.** It is MPDiT's: `randn` spectral weights, a default `Conv1d`, and xavier `fc0` / `fc1`. Every other weight equals the sinusoidal model's at the same seed.
+- **Config.** `jit-s2-spatial-nogate-fno-time.yaml` is the no-gate run plus `time_embed: fno`: 29,553,796 params (−132,320).
+- **Scale at init.** `‖t_emb‖` ≈ 164 against `‖y_emb‖` ≈ 0.39; the sinusoidal embedder gives ≈ 0.88. `scripts/fno_time_norms.py` prints these numbers for a model at init or a trained checkpoint.
+
 ---
 
 ## Project Structure
@@ -529,9 +544,10 @@ PYTHONPATH=. python tests/test_ssc_static_cpu.py          # ssc=static
 PYTHONPATH=. python tests/test_incontext_row_cpu.py       # row layout; "off" settings bit-identical to HEAD
 PYTHONPATH=. python tests/test_incontext_diagonal_cpu.py  # diagonal layout; prefix/row bit-identical to HEAD
 PYTHONPATH=. python tests/test_adaln_mode_cpu.py          # adaln_cond = full | mlp | none
+PYTHONPATH=. python tests/test_fno_time_cpu.py            # time_embed = fno; sinusoidal bit-identical to 73c8c58
 ```
 
-`tests/test_stateinit_model.py` and `tests/test_ssc_model.py` need the real `mamba_ssm`. The GPU checks (`scripts/check_stateinit_cuda.py`, `scripts/check_incontext_row_cuda.py`, `scripts/check_incontext_diagonal_cuda.py`) run at the start of an arm's first Kaggle session.
+`tests/test_stateinit_model.py` and `tests/test_ssc_model.py` need the real `mamba_ssm`. The GPU checks (`scripts/check_stateinit_cuda.py`, `scripts/check_incontext_row_cuda.py`, `scripts/check_incontext_diagonal_cuda.py`, `scripts/check_fno_time_cuda.py`) run at the start of an arm's first Kaggle session.
 
 Every new arm keeps its "off" setting byte-identical to the previous model and proves it in a CPU test (state_dict transplant from `git show HEAD:` and `max|diff| == 0`).
 

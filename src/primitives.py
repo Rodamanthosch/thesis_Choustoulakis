@@ -198,6 +198,141 @@ class TimestepEmbedder(nn.Module):
         return self.mlp(self.timestep_embedding(t, self.frequency_embedding_size))
 
 
+# ── FNO time embedding (MPDiT, Dao & Metaxas, arXiv 2603.26357) ──────────────
+# SpectralConv1d and FNOTimestepEmbedder are VERBATIM from the official code,
+# github.com/quandao10/MPDiT, models/mpdit.py at commit
+# 258ebda7a2e15dc99f3f3948520e3098f348dd9f (== Algorithms 1-2 of the paper's
+# appendix), except that FNOTimestepEmbedder.forward wraps their forward
+# (_forward_mpdit, unchanged) with autocast OFF: MPDiT trains in fp32, and under
+# our bf16 autocast its einsums / linears / Conv1d would otherwise drop to
+# bf16. The output is fp32 (the weights' dtype); in fp32 the wrapper is a no-op,
+# so the output equals the official class bit for bit
+# (tests/test_fno_time_cpu.py check B). Init as in their model: torch.randn
+# spectral weights (unscaled), PyTorch-default Conv1d, xavier + zero bias on
+# fc0 / fc1 (their _basic_init), and NOT the std-0.02 init the MLP embedder
+# gets. t is passed unchanged: ours has t = 1 clean (theirs t = 1 noise), and
+# the embedder is learned, so no flip.
+
+TIME_EMBEDS = ("sinusoidal", "fno")
+
+
+class SpectralConv1d(nn.Module):
+    def __init__(self, in_channels, out_channels, modes):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.modes = modes
+
+        self.weights_real = nn.Parameter(
+            torch.randn(in_channels, out_channels, modes)
+        )
+        self.weights_imag = nn.Parameter(
+            torch.randn(in_channels, out_channels, modes)
+        )
+
+    def forward(self, x):
+        # Store original dtype and convert to float32 for FFT
+        original_dtype = x.dtype
+        x_float32 = x.float()
+
+        # Compute FFT in float32
+        x_ft = torch.fft.rfft(x_float32, dim=-1)
+        x_ft_real = x_ft.real
+        x_ft_imag = x_ft.imag
+
+        # Rest of computation in float32
+        out_ft_real = torch.zeros(
+            x.shape[0], self.out_channels, x.shape[-1]//2 + 1,
+            device=x.device, dtype=torch.float32
+        )
+        out_ft_imag = torch.zeros(
+            x.shape[0], self.out_channels, x.shape[-1]//2 + 1,
+            device=x.device, dtype=torch.float32
+        )
+
+        if self.modes <= x_ft_real.shape[-1]:
+            # Complex multiplication
+            x_real_modes = x_ft_real[:, :, :self.modes]
+            x_imag_modes = x_ft_imag[:, :, :self.modes]
+
+            # Ensure weights are in float32
+            weights_real = self.weights_real.float()
+            weights_imag = self.weights_imag.float()
+
+            # Complex multiplication: (a + bi)(c + di) = (ac - bd) + (ad + bc)i
+            real_result = torch.einsum("bim,iom->bom", x_real_modes, weights_real) - \
+                         torch.einsum("bim,iom->bom", x_imag_modes, weights_imag)
+            imag_result = torch.einsum("bim,iom->bom", x_real_modes, weights_imag) + \
+                         torch.einsum("bim,iom->bom", x_imag_modes, weights_real)
+
+            out_ft_real[:, :, :self.modes] = real_result
+            out_ft_imag[:, :, :self.modes] = imag_result
+
+        # Combine and inverse FFT
+        out_ft = torch.complex(out_ft_real, out_ft_imag)
+        result = torch.fft.irfft(out_ft, n=x.shape[-1], dim=-1)
+
+        # Convert back to original dtype
+        return result.to(original_dtype)
+
+
+class FNOTimestepEmbedder(nn.Module):
+    def __init__(self, hidden_size, modes=16, width=32):
+        super().__init__()
+        self.modes = modes
+        self.width = width
+
+        # Lifting layer - project time to higher dimensional space
+        self.fc0 = nn.Linear(1, self.width)
+
+        # Fourier layers
+        self.conv0 = SpectralConv1d(self.width, self.width, self.modes)
+        self.conv1 = SpectralConv1d(self.width, self.width, self.modes)
+        self.conv2 = SpectralConv1d(self.width, self.width, self.modes)
+
+        # Local convolutions
+        self.w0 = nn.Conv1d(self.width, self.width, 1)
+        self.w1 = nn.Conv1d(self.width, self.width, 1)
+        self.w2 = nn.Conv1d(self.width, self.width, 1)
+
+        # Projection layer
+        self.fc1 = nn.Linear(self.width, hidden_size)
+
+    def forward(self, t):
+        # Ours, not MPDiT's: the whole embedder with autocast off, in the
+        # weights' dtype (fp32 in training), so the output is fp32 under bf16.
+        with torch.autocast(device_type=t.device.type, enabled=False):
+            return self._forward_mpdit(t.to(self.fc0.weight.dtype))
+
+    def _forward_mpdit(self, t):
+        # MPDiT's FNOTimestepEmbedder.forward, verbatim.
+        batch_size = t.shape[0]
+        t = t.unsqueeze(-1)  # [batch, 1]
+
+        # Create a temporal grid around each timestep
+        grid = torch.linspace(-1, 1, 32, device=t.device).unsqueeze(0).repeat(batch_size, 1)
+        # Center grid around timestep value
+        grid = grid + t
+
+        # Lift to higher dimension
+        x = self.fc0(grid.unsqueeze(-1))  # [batch, grid_size, width]
+        x = x.permute(0, 2, 1)  # [batch, width, grid_size]
+
+        # Fourier layers
+        x = self.conv0(x) + self.w0(x)
+        x = F.gelu(x)
+
+        x = self.conv1(x) + self.w1(x)
+        x = F.gelu(x)
+
+        x = self.conv2(x) + self.w2(x)
+
+        # Global average pooling and projection
+        x = x.mean(dim=-1)  # [batch, width]
+        x = self.fc1(x)
+        return x
+
+
 class LabelEmbedder(nn.Module):
     """
     Reference LabelEmbedder: NO internal dropout. Label dropout happens

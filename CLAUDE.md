@@ -562,6 +562,7 @@ A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` chan
 | `model:` key | values | meaning |
 |---|---|---|
 | `time_embed` | `sinusoidal` (default) \| `fno` | DiT's sinusoid + MLP (246,528 params at D = 384), byte-for-byte the previous model \| MPDiT's FNO (114,208) |
+| `fno_init` | `mpdit` (default) \| `matched` | MPDiT's init verbatim, byte-for-byte `0562769` \| the same, then `fc1.weight` rescaled once (see below); legal only with `time_embed: fno` (asserted) |
 
 **Init and RNG.**
 - The baseline `TimestepEmbedder` draws random numbers at three points:
@@ -577,9 +578,20 @@ A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` chan
   - a PyTorch-default `Conv1d`;
   - xavier and zero bias on `fc0` / `fc1` (their `_basic_init`);
   - **not** the std-0.02 init. `initialize_weights` applies that only to a `TimestepEmbedder`.
+- **`fno_init: matched`.** After that init, still inside the swap's `fork_rng` and before the assignment, `fc1.weight` is multiplied by
+  `s = mean_t ‖t_emb_sin‖ / mean_t ‖t_emb_fno‖` (t = `linspace(0, 1, 101)`). It is computed by `src/primitives.py::fno_matched_scale`:
+  - `t_emb_sin` is the sinusoidal `t_embedder` already built and initialised at the same seed;
+  - both run in fp32 under `no_grad` with autocast off.
+  - `fc1.bias` is 0, so `t_emb` scales by exactly s.
+  - No random numbers are drawn: every other weight equals `mpdit`'s, the RNG state is unchanged, and mean ‖t_emb‖ equals the sinusoidal model's.
+  - Shapes are those of `mpdit`; only `model_signature` (`fno_init`) tells their checkpoints apart. A 0562769 fno-time signature, without the key, matches `mpdit` only.
+- **Why matched.** In MPDiT, t_emb feeds only a shared AdaIN and the class enters through tokens. Here `c = t_emb + y_emb` feeds every adaLN through SiLU, so the verbatim scale drowns the class.
 
 **Measured and structural facts.**
-- **At init** (Tiny-IN, seed 42, 101 values of t): `‖t_emb‖` ≈ 164 (130–219) against `‖y_emb‖` ≈ 0.39, a ratio of ≈ 418. The sinusoidal embedder gives ≈ 0.88 (ratio 2.3). `c` is almost all time at the start.
+- **At init** (Tiny-IN, seed 42, 101 values of t, `‖y_emb‖` ≈ 0.391 throughout):
+  - `mpdit`: `‖t_emb‖` ≈ 164 (130–219), a ratio of ≈ 418. `c` is almost all time at the start.
+  - `matched`: s = 0.0054, so `‖t_emb‖` is 0.884 (0.699–1.184) and the ratio 2.26.
+  - sinusoidal: 0.884 (0.879–0.887), ratio 2.26.
 - **Inert parameters.** MPDiT's own design gives **exactly zero gradient** to 33,792 of the FNO's 114,208 parameters; the official class gives the same zeros.
   - Each spectral layer's DC imaginary weights: a real signal's DC mode is real, and `irfft` ignores its imaginary part.
   - `conv2` beyond its real DC mode (`weights_real[..., 1:]`, all of `weights_imag`): the grid mean after it keeps only its DC output.
@@ -588,8 +600,9 @@ A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` chan
 | Tiny-IN config under `configs/tiny_imagenet/` | params |
 |---|---|
 | `jit-s2-spatial-nogate-fno-time` (no-gate + `time_embed: fno`) | 29,553,796 (29,686,116 − 246,528 + 114,208) |
+| `jit-s2-spatial-nogate-fno-time-matched` (+ `fno_init: matched`) | 29,553,796 |
 
-The notebook `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-fno-time.ipynb` (RUN `exp_spatial_fnotime`, TAG `spatial-fnotime`) does three things:
+The notebooks `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-fno-time.ipynb` (RUN `exp_spatial_fnotime`, TAG `spatial-fnotime`) and `…-fno-time-matched.ipynb` (RUN `exp_spatial_fnomatched`, TAG `spatial-fnomatched`) each do three things:
 - runs the CPU test and the GPU check;
 - trains for 100 epochs and runs the plain FID eval;
 - prints `scripts/fno_time_norms.py` on the EMA1 weights.
@@ -611,9 +624,17 @@ Test D prints the same numbers at init. Its CLI loads a checkpoint the way `eval
   - the grads are non-zero on every live entry and exactly 0 on the inert ones;
 - both builders give the same model and the 29,553,796 count;
 - a baseline `state_dict` and signature are refused (both ways, legacy included);
-- `spatial_global` passes the flag through.
+- `spatial_global` passes the flag through;
+- **F1:** `fno_init: mpdit` (and sinusoidal) is bit-identical to `0562769` (pinned; `FNO_INIT_REFERENCE=<rev>` overrides);
+- **F2:** `matched` at the same seed:
+  - mean ‖t_emb‖ equals the sinusoidal model's (rel 1e-6; 6.7e-8 measured);
+  - the spectral, `Conv1d` and `fc0` weights and `fc1.bias` equal `mpdit`'s;
+  - `fc1.weight` is `mpdit`'s × s;
+  - every other weight and the RNG state are unchanged;
+- **F3:** prints the init numbers;
+- **F4:** both builders agree; matched ↔ fno-time signatures are refused; `matched` with sinusoidal raises; `spatial_global` passes `fno_init`.
 
-`scripts/check_fno_time_cuda.py` is the GPU check: cuFFT under bf16 against the CPU, batch 128 fwd + bwd, it/s and memory against `jit-s2-spatial-nogate`. fvcore does not count `rfft` / `irfft`; the embedder is ~308K MACs per image (MLP: 246K).
+`scripts/check_fno_time_cuda.py [--config <fno config>]` is the GPU check: cuFFT under bf16 against the CPU, batch 128 fwd + bwd, it/s and memory against `jit-s2-spatial-nogate`. fvcore does not count `rfft` / `irfft`; the embedder is ~308K MACs per image (MLP: 246K).
 
 ## JiT-S2-VMamba + SASF (`model: vmamba_sasf`)
 

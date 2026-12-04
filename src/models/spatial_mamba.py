@@ -57,7 +57,7 @@ from src.primitives import (
     TimestepEmbedder, LabelEmbedder,
     BottleneckPatchEmbed, FinalLayer, modulate, _dwconv_tokens,
     NORMS, convert_rmsnorm_to_derf, ssm_rms_norm,
-    TIME_EMBEDS, FNOTimestepEmbedder,
+    TIME_EMBEDS, FNOTimestepEmbedder, FNO_INITS, fno_matched_scale,
 )
 from src.feature_rope import apply_feature_rope, validate_feature_rope
 from src.models.vmamba import FFN_CLASSES
@@ -735,7 +735,10 @@ class JiTSpatialMamba(nn.Module):
     MPDiT's FNO time embedding (FNOTimestepEmbedder, src/primitives.py), run in
     fp32 with autocast off. Only t_embedder changes (c = t_emb + y_emb as
     before), and every other weight equals the sinusoidal model's at the same
-    seed (the FNO is swapped in under fork_rng after the init).
+    seed (the FNO is swapped in under fork_rng after the init). fno_init
+    "mpdit" keeps MPDiT's init verbatim; "matched" then rescales fc1.weight once
+    so the mean ||t_emb|| over t in [0, 1] equals the sinusoidal embedder's at
+    the same seed (no random numbers drawn).
     """
     def __init__(
         self,
@@ -810,11 +813,19 @@ class JiTSpatialMamba(nn.Module):
         # src/primitives.py): "sinusoidal" -> DiT's sinusoid + MLP, the model
         # above byte-for-byte | "fno" -> MPDiT's FNO time embedding
         time_embed: str = "sinusoidal",
+        #   FNO init (time_embed fno only): "mpdit" -> MPDiT's, verbatim |
+        #   "matched" -> then fc1 rescaled to the sinusoidal mean ||t_emb||
+        fno_init: str = "mpdit",
     ):
         super().__init__()
         assert time_embed in TIME_EMBEDS, (
             "Unknown time_embed=%r (use %s)" % (time_embed, " | ".join(TIME_EMBEDS)))
+        assert fno_init in FNO_INITS, (
+            "Unknown fno_init=%r (use %s)" % (fno_init, " | ".join(FNO_INITS)))
+        assert fno_init == "mpdit" or time_embed == "fno", (
+            "fno_init=%s needs time_embed: fno (got %r)" % (fno_init, time_embed))
         self.time_embed = time_embed
+        self.fno_init = fno_init
         validate_feature_rope(feature_rope, feature_rope_theta, int(expand * hidden_size))
         assert register_ca_mode in REGISTER_CA_MODES, (
             "Unknown register_ca_mode=%r (use %s)"
@@ -1005,7 +1016,7 @@ class JiTSpatialMamba(nn.Module):
             # init. So every other weight and the RNG state after construction
             # equal the baseline's at the same seed; the FNO is built and
             # initialised under fork_rng and swapped in (same _modules slot, so
-            # the t_embedder.* keys stay first). Init as MPDiT's model: randn
+            # the t_embedder.* keys keep their place). Init as MPDiT's model: randn
             # spectral weights and PyTorch-default Conv1d at construction, then
             # its _basic_init (xavier, zero bias) on fc0 / fc1; no std-0.02.
             with torch.random.fork_rng(devices=[]):
@@ -1013,6 +1024,13 @@ class JiTSpatialMamba(nn.Module):
                 for lin in (fno.fc0, fno.fc1):
                     nn.init.xavier_uniform_(lin.weight)
                     nn.init.constant_(lin.bias, 0)
+                if fno_init == "matched":
+                    # ONE deterministic rescale (fc1.bias is 0, so t_emb scales
+                    # by s): mean_t ||t_emb|| becomes the sinusoidal embedder's,
+                    # self.t_embedder here being that one, already initialised.
+                    s = fno_matched_scale(fno, self.t_embedder)
+                    with torch.no_grad():
+                        fno.fc1.weight.mul_(s)
             self.t_embedder = fno.to(self.pos_embed.device)
 
     def initialize_weights(self):

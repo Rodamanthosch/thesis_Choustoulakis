@@ -336,6 +336,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         register_lpu="legacy",
         # ── orthogonal modifier, passed to JiTSpatialMamba ──
         time_embed="sinusoidal",       # "sinusoidal" | "fno" (MPDiT's FNO time embedding)
+        fno_init="mpdit",              # "mpdit" | "matched" (time_embed fno only)
     ):
         off = {
             "in_context_len": (in_context_len, 0),
@@ -394,6 +395,7 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             in_context_start=global_start if global_len > 0 else 0,
             in_context_content="class", in_context_positions=None,
             time_embed=time_embed,
+            fno_init=fno_init,
         )
         self.global_len = global_len
         self.global_start = global_start

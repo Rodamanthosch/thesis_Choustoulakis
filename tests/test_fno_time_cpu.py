@@ -39,6 +39,25 @@ Checks:
       baseline signature saved before the key), a legacy baseline signature
       still matches its own config; spatial_global passes time_embed through.
 
+fno_init (time_embed fno only): "mpdit" (default) = MPDiT's init verbatim;
+"matched" = the same, then fc1.weight (bias 0) rescaled once by
+s = mean_t ||t_emb_sin|| / mean_t ||t_emb_fno||, t = linspace(0, 1, 101).
+  F1. fno_init mpdit (and sinusoidal) is bit-identical to the commit before
+      the key (pinned 0562769; FNO_INIT_REFERENCE=<rev> overrides): same
+      keys, init and RNG, strict both ways, max|diff| == 0 perturbed, gate
+      off / on.
+  F2. matched at the same seed: RNG after construction == the sinusoidal and
+      mpdit models'; mean_t ||t_emb|| == the sinusoidal model's (rel 1e-6);
+      spectral / Conv1d / fc0 weights and fc1.bias == mpdit's; fc1.weight ==
+      mpdit's x s (s recomputed here from the two built models); every tensor
+      outside t_embedder.* == the sinusoidal model's. Small model and Tiny-IN.
+  F3. PRINT ONLY: check D's numbers for matched (Tiny-IN, seed 42), and s.
+  F4. both build_models on jit-s2-spatial-nogate-fno-time-matched.yaml: same
+      tensors, 29,553,796 params; signatures matched <-> fno-time refused
+      both ways, a fno-time signature saved before the key matches fno-time
+      and is refused by matched; matched with time_embed sinusoidal raises;
+      spatial_global passes fno_init through.
+
 Run from the repo root:
     PYTHONPATH=. python tests/test_fno_time_cpu.py
 """
@@ -446,5 +465,113 @@ print(f"E  {os.path.basename(CONFIG)}: train == eval build_model, {EXPECTED_PARA
       f"(base {BASE_PARAMS:,} - 246,528 + {FNO_PARAMS:,}); a baseline state_dict is refused "
       "strictly; signatures fno <-> baseline refused both ways (legacy baseline too), legacy "
       "baseline matches its config; spatial_global passes time_embed through")
+
+
+# ═══ F. fno_init: mpdit (verbatim) | matched (fc1 rescaled) ════════════════
+MATCHED = "configs/tiny_imagenet/jit-s2-spatial-nogate-fno-time-matched.yaml"
+REF_F = os.environ.get("FNO_INIT_REFERENCE", "0562769")
+try:
+    ref_f_src = subprocess.run(["git", "show", f"{REF_F}:src/models/spatial_mamba.py"],
+                               cwd=REPO_ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+except Exception as e:                                      # pragma: no cover
+    print(f"F1 SKIPPED (git show {REF_F} failed: {e})")
+    ref_f_src = None
+if ref_f_src is not None:
+    ref_f = types.ModuleType("ref_spatial_mamba_fno")
+    exec(compile(ref_f_src, f"{REF_F}:src/models/spatial_mamba.py", "exec"), ref_f.__dict__)
+    x, t, y = inputs()
+    for te in ("fno", "sinusoidal"):
+        for gate in (False, True):
+            ref = build(ref_f.JiTSpatialMamba, time_embed=te, gate=gate)
+            rng_ref = torch.get_rng_state()
+            new = build(time_embed=te, fno_init="mpdit", gate=gate)
+            assert torch.equal(rng_ref, torch.get_rng_state()), (te, gate)
+            sd_r, sd_n = ref.state_dict(), new.state_dict()
+            assert list(sd_r) == list(sd_n) and all(torch.equal(sd_r[k], sd_n[k]) for k in sd_r)
+            perturb(ref, 0.1)
+            new.load_state_dict(ref.state_dict(), strict=True)
+            ref.load_state_dict(new.state_dict(), strict=True)
+            with torch.no_grad():
+                assert maxdiff(ref(x, t, y), new(x, t, y)) == 0, (te, gate)
+    print(f"F1 fno_init mpdit (and sinusoidal) == {REF_F}: same keys, init and RNG, strict both "
+          "ways, max|diff| == 0 perturbed (gate off / on)")
+
+
+T101 = torch.linspace(0, 1, 101)
+
+
+@torch.no_grad()
+def mean_t_norm(net):
+    return net.t_embedder(T101).float().norm(dim=-1).mean()
+
+
+def check_matched(sin, mp, ma, what):
+    """F2's equalities; returns s (recomputed from the sinusoidal and mpdit models)."""
+    s = (mean_t_norm(sin) / mean_t_norm(mp)).item()
+    rel = abs(mean_t_norm(ma).item() / mean_t_norm(sin).item() - 1)
+    assert rel < 1e-6, (what, rel)
+    sd_s, sd_p, sd_a = sin.state_dict(), mp.state_dict(), ma.state_dict()
+    assert list(sd_p) == list(sd_a)
+    for k in sd_p:
+        if k == "t_embedder.fc1.weight":
+            assert torch.equal(sd_a[k], sd_p[k] * s), (what, k)
+        else:
+            assert torch.equal(sd_a[k], sd_p[k]), (what, k)          # incl. fc1.bias (0)
+    rest = [k for k in sd_s if not k.startswith("t_embedder.")]
+    assert rest == [k for k in sd_a if not k.startswith("t_embedder.")]
+    assert all(torch.equal(sd_s[k], sd_a[k]) for k in rest), what
+    assert torch.count_nonzero(ma.t_embedder.fc1.bias) == 0
+    return s, rel
+
+
+for gate in (False, True):
+    sin = build(gate=gate)
+    rng_sin = torch.get_rng_state()
+    mp = build(time_embed="fno", gate=gate)
+    assert torch.equal(rng_sin, torch.get_rng_state())
+    ma = build(time_embed="fno", fno_init="matched", gate=gate)
+    assert torch.equal(rng_sin, torch.get_rng_state()), "matched moved the RNG"
+    check_matched(sin, mp, ma, f"small gate={gate}")
+
+cfg_m = yaml.safe_load(open(os.path.join(REPO_ROOT, MATCHED), encoding="utf-8"))
+assert cfg_m["model"]["fno_init"] == "matched" and cfg_m["experiment"]["seed"] == seed
+torch.manual_seed(seed)
+m_matched = bm_eval(cfg_m).eval()
+s_tiny, rel_tiny = check_matched(m_base, m_eval, m_matched, "Tiny-IN")
+print(f"F2 matched: same RNG as the sinusoidal / mpdit builds; mean_t ||t_emb|| == the sinusoidal "
+      f"model's (rel {rel_tiny:.1e} on Tiny-IN); spectral / Conv1d / fc0 and fc1.bias == mpdit's, "
+      f"fc1.weight == mpdit's x s; every tensor outside t_embedder.* == the sinusoidal model's "
+      f"(small model gate off / on, and Tiny-IN)")
+
+s_m = time_norm_stats(m_matched, NC)
+print("F3 (print only) at init, Tiny-IN config, seed %d, 101 t in [0, 1], %d classes:" % (seed, NC))
+print("     " + format_stats("fno matched", s_m))
+print("     " + format_stats("fno mpdit  ", s_f))
+print("     " + format_stats("sinusoidal ", s_b))
+print("     s = %.6g (fc1.weight scale)" % s_tiny)
+
+torch.manual_seed(seed)
+m_train_m = bm_train(cfg_m).eval()
+sd_t, sd_e = m_train_m.state_dict(), m_matched.state_dict()
+assert list(sd_t) == list(sd_e) and all(torch.equal(sd_t[k], sd_e[k]) for k in sd_t)
+assert n_params(m_matched) == EXPECTED_PARAMS and m_matched.fno_init == "matched"
+sig_m = model_signature(cfg_m)
+assert sig_m["fno_init"] == "matched" and sig_f["fno_init"] == "mpdit"
+legacy_f = {k: v for k, v in sig_f.items() if k != "fno_init"}       # as 0562769 saved it
+assert refused(sig_m, cfg_f) and refused(sig_f, cfg_m) and refused(legacy_f, cfg_m)
+assert check_model_signature({"model_signature": legacy_f}, cfg_f) is True
+assert check_model_signature({"model_signature": sig_m}, cfg_m) is True
+try:
+    build(time_embed="sinusoidal", fno_init="matched")
+    raise RuntimeError("fno_init matched accepted with time_embed sinusoidal")
+except AssertionError:
+    pass
+cfg_g["model"]["fno_init"] = "matched"
+for bm in (bm_train, bm_eval):
+    assert bm(cfg_g).fno_init == "matched"
+print(f"F4 {os.path.basename(MATCHED)}: train == eval build_model, {EXPECTED_PARAMS:,} params; "
+      "signatures matched <-> fno-time refused both ways, a fno-time signature without fno_init "
+      "matches fno-time and is refused by matched; matched + sinusoidal raises; spatial_global "
+      "passes fno_init through")
 
 print("PASS")

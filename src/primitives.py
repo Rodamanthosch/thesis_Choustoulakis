@@ -214,6 +214,22 @@ class TimestepEmbedder(nn.Module):
 # the embedder is learned, so no flip.
 
 TIME_EMBEDS = ("sinusoidal", "fno")
+# FNO init: "mpdit" = MPDiT's model init (above), verbatim; "matched" = the same,
+# then fc1.weight (bias 0) rescaled once by fno_matched_scale so the mean
+# ||t_emb|| equals the sinusoidal embedder's at the same seed.
+FNO_INITS = ("mpdit", "matched")
+
+
+@torch.no_grad()
+def fno_matched_scale(fno, ref, n_t=101):
+    """s = mean_t ||ref(t)|| / mean_t ||fno(t)||, t = linspace(0, 1, n_t) on fno's
+    device, both in fp32 with autocast off. Draws no random numbers."""
+    dev = fno.fc0.weight.device
+    t = torch.linspace(0, 1, n_t, device=dev)
+    with torch.autocast(device_type=dev.type, enabled=False):
+        num = ref(t).float().norm(dim=-1).mean()
+        den = fno(t).float().norm(dim=-1).mean()
+    return (num / den).item()
 
 
 class SpectralConv1d(nn.Module):

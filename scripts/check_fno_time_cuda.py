@@ -2,7 +2,8 @@
 scripts/check_fno_time_cuda.py
 ==============================
 GPU check for JiT-S2-Spatial-Mamba with MPDiT's FNO time embedding
-(configs/tiny_imagenet/jit-s2-spatial-nogate-fno-time.yaml: time_embed fno).
+(configs/tiny_imagenet/jit-s2-spatial-nogate-fno-time.yaml: time_embed fno;
+--config picks another FNO config, e.g. ...-fno-time-matched.yaml).
 Run it once at the start of the run's first Kaggle session, after
 tests/test_fno_time_cpu.py.
 
@@ -15,8 +16,10 @@ tests/test_fno_time_cpu.py.
   3. Training-step speed (fwd+bwd+AdamW, bf16, batch 128) and peak memory for
      jit-s2-spatial-nogate and the FNO config.
 
-Run (on GPU, from the repo root):  python scripts/check_fno_time_cuda.py
+Run (on GPU, from the repo root):
+    python scripts/check_fno_time_cuda.py [--config configs/tiny_imagenet/<fno config>.yaml]
 """
+import argparse
 import copy
 import os
 import sys
@@ -33,7 +36,9 @@ from scripts.evaluate import build_model
 assert torch.cuda.is_available(), "This check needs a GPU."
 dev = "cuda"
 ok = True
-CONFIG = "configs/tiny_imagenet/jit-s2-spatial-nogate-fno-time.yaml"
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--config", default="configs/tiny_imagenet/jit-s2-spatial-nogate-fno-time.yaml")
+CONFIG = _ap.parse_args().config
 BASE = "configs/tiny_imagenet/jit-s2-spatial-nogate.yaml"
 BS = 128
 
@@ -119,7 +124,7 @@ def step_rate(cfg, bs=BS, warmup=5, iters=20):
 
 
 r_ref = None
-for name, path in (("spatial no gate (reference)", BASE), ("+ FNO time embedding", CONFIG)):
+for name, path in (("spatial no gate (reference)", BASE), (f"+ FNO ({os.path.basename(CONFIG)})", CONFIG)):
     try:
         r, peak = step_rate(yaml.safe_load(open(path)))
     except torch.cuda.OutOfMemoryError:

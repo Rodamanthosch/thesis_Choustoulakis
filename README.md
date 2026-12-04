@@ -163,6 +163,7 @@ Only `t_embedder` changes: `c = t_emb + y_emb` and everything downstream are unc
 - **Init.** It is MPDiT's: `randn` spectral weights, a default `Conv1d`, and xavier `fc0` / `fc1`. Every other weight equals the sinusoidal model's at the same seed.
 - **Config.** `jit-s2-spatial-nogate-fno-time.yaml` is the no-gate run plus `time_embed: fno`: 29,553,796 params (−132,320).
 - **Scale at init.** `‖t_emb‖` ≈ 164 against `‖y_emb‖` ≈ 0.39; the sinusoidal embedder gives ≈ 0.88. `scripts/fno_time_norms.py` prints these numbers for a model at init or a trained checkpoint.
+- **`fno_init: matched`** (`jit-s2-spatial-nogate-fno-time-matched.yaml`) keeps MPDiT's init, then rescales `fc1` once (s ≈ 0.0054). The mean `‖t_emb‖` then equals the sinusoidal model's (0.884) at the same seed, and no other weight changes.
 
 ---
 

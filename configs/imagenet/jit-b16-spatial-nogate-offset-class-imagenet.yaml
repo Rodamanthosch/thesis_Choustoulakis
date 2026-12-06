@@ -19,7 +19,7 @@
 #   locally); evaluate.py prints the exact count.
 #
 # Code: src/models/spatial_global.py; tests/test_spatial_offset_class_cpu.py.
-# Launch: MODEL spatial-nogate-b16-offset-class, scripts/icarus/submit_imagenet.sh.
+# Launch: MODEL spatial-nogate-b16-offset-class, scripts/aris/submit_imagenet.sh.
 # ============================================================
 
 experiment:

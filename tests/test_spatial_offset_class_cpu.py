@@ -41,6 +41,10 @@ Checks:
   H.  both build_models on jit-s2-spatial-nogate-offset-class.yaml: train ==
       eval, 30,865,764 params; the signature carries linear_class; a signature
       without global_source, or with "linear", is refused for this config.
+      Also configs/imagenet/jit-b16-spatial-nogate-offset-class-imagenet.yaml:
+      the no-gate B/16 config plus the Tiny-IN offset keys and nothing else;
+      train == eval, 123,294,756 params, no tokens, every block the identity
+      at init (CPU forward at 256x256, batch 1).
   I.  scripts/measure_spatial_global.py on linear_class: time_frac <= 1e-12
       for every class (null included); r_xe / s_norm / class_frac finite;
       g_over_s / tok_read NaN.
@@ -486,6 +490,53 @@ if yaml is not None:
     print("H  jit-s2-spatial-nogate-offset-class.yaml: train == eval build_model, 30,865,764 "
           "params (== offset-linear); the signatures differ only in global_source; a "
           "linear or pre-global_source signature is refused, and vice versa")
+
+    # ImageNet-256 B/16: the no-gate config + the Tiny-IN offset keys
+    def load_in(name):
+        return yaml.safe_load(open(os.path.join(REPO_ROOT, "configs", "imagenet",
+                                                f"jit-b16-spatial-nogate{name}-imagenet.yaml"),
+                                   encoding="utf-8"))
+
+    cfg_b, expect = load_in("-offset-class"), load_in("")
+    offset_keys = {k: v for k, v in cfg_c["model"].items()
+                   if k.startswith("global_") or k == "offset_bias"}
+    assert offset_keys == dict(global_source="linear_class", global_len=0, global_start=4,
+                               global_readback=False)
+    expect["experiment"].update(name="jit-b16-spatial-imagenet-nogate-offset-class",
+                                model="spatial_global")
+    expect["model"].update(offset_keys)
+    expect["checkpoint"]["output_dir"] = "experiments/imagenet/jit-b16-spatial-nogate-offset-class"
+    assert cfg_b == expect
+    torch.manual_seed(0)
+    mt = bm_train(cfg_b)
+    torch.manual_seed(0)
+    me = bm_eval(cfg_b)
+    sd_t, sd_e = mt.state_dict(), me.state_dict()
+    assert list(sd_t) == list(sd_e) and all(torch.equal(sd_t[k], sd_e[k]) for k in sd_t)
+    assert n_params(mt) == 118_576_164 + 8 * 768 * 768 == 123_294_756, n_params(mt)
+    assert type(mt) is type(me) is JiTSpatialGlobal and mt.global_source == "linear_class"
+    assert mt.global_len == mt.in_context_len == 0
+    assert not any("incontext" in k for k in sd_t)                        # no token slots
+    assert [type(b.mixer).__name__ for b in mt.blocks] == \
+        ["StructureAwareSSM"] * 4 + ["SpatialOffsetSSM"] * 8
+    x256, t1, y1 = torch.randn(1, 3, 256, 256), torch.rand(1), torch.randint(0, 1000, (1,))
+    seen = []
+    hooks = [b.register_forward_hook(
+        lambda mod, args, out: seen.append((tuple(out.shape), maxdiff(out, args[0]))))
+        for b in mt.blocks]
+    with torch.no_grad():
+        mt(x256, t1, y1)
+        for h in hooks:
+            h.remove()
+        assert seen == [((1, 256, 768), 0.0)] * 12, seen
+        perturb_zero_init(mt)
+        me.load_state_dict(mt.state_dict(), strict=True)
+        out_t = mt(x256, t1, y1)
+        assert out_t.abs().sum() > 0 and maxdiff(out_t, me(x256, t1, y1)) == 0
+    del mt, me, sd_t, sd_e
+    print("H  jit-b16-spatial-nogate-offset-class-imagenet.yaml: the no-gate B/16 config + the "
+          "Tiny-IN offset keys only; train == eval build_model, 123,294,756 params, no tokens, "
+          "every block the identity at init (256 rows)")
 
 # ═══ I. the diagnostic ══════════════════════════════════════════════════════
 import importlib.util                                                         # noqa: E402

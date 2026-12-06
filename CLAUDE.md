@@ -874,6 +874,8 @@ trains that class-only offset from scratch.
 |---|---|---|
 | `jit-s2-spatial-nogate-offset-class` | 30,865,764 | `…-tinyin-nogate-offset-class.ipynb` (`spatial-offset-class`) |
 
+ImageNet-256 B/16: `configs/imagenet/jit-b16-spatial-nogate-offset-class-imagenet.yaml` (123,294,756 params, builder check in H below), launched as MODEL `spatial-nogate-b16-offset-class` by `scripts/icarus/submit_imagenet.sh` (Icarus defaults; hands over to `scripts/aris/submit_imagenet.sh`, so a new MODEL is added under `scripts/aris/` only).
+
 `tests/test_spatial_offset_class_cpu.py` proves:
 - `tokens` (full / write-only / M 0 / gate on) and `linear` are bit-identical to
   `cf2c2b1` (pinned; `OFFSET_CLASS_REFERENCE=<rev>` overrides), `linear`'s
@@ -887,7 +889,7 @@ trains that class-only offset from scratch.
 - no dead parameters, the count, the guards;
 - the freeze: `time` raises, the `all` / `class` tables and forwards equal naive
   float64 loops, and class == all;
-- both `build_model`s, and the signatures (`linear` ↔ `linear_class` and a
+- **H:** both `build_model`s, and the signatures (`linear` ↔ `linear_class` and a
   signature without `global_source` refused);
 - the diagnostic's `time_frac` ≤ 1e-12.
 

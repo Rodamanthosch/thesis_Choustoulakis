@@ -353,6 +353,8 @@ or the one-shot launcher (environment, dependencies and `torchrun`; edit `DATA_D
 bash scripts/run_imagenet.sh <jit|vim|vmamba|spatial|vmamba2|sasf> [N_GPUS] [EPOCHS]
 ```
 
+On Slurm, `scripts/aris/submit_imagenet.sh` (ARIS) and `scripts/icarus/submit_imagenet.sh` (Icarus) queue a chain of resuming jobs, e.g. the class-only state offset at B/16 (`configs/imagenet/jit-b16-spatial-nogate-offset-class-imagenet.yaml`, 123,294,756 params): `GPUS=<per node> TIME=<wall time> bash scripts/icarus/submit_imagenet.sh spatial-nogate-b16-offset-class [N_JOBS] [EPOCHS]`.
+
 ### Reproduce JiT-B from the paper (Table 9)
 
 ```bash

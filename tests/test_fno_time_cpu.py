@@ -58,6 +58,24 @@ s = mean_t ||t_emb_sin|| / mean_t ||t_emb_fno||, t = linspace(0, 1, 101).
       and is refused by matched; matched with time_embed sinusoidal raises;
       spatial_global passes fno_init through.
 
+G.  configs/tiny_imagenet/jit-s2-spatial-nogate-offset-class-fno-time.yaml
+    (spatial_global, global_source linear_class + time_embed fno, fno_init
+    mpdit):
+  G1. the YAML is offset-class's plus time_embed: fno (name / output_dir
+      aside, no fno_init key); train == eval build_model, 30,733,444 params
+      (30,865,764 - 246,528 + 114,208); FNO t_embedder, blocks 4-11
+      SpatialOffsetSSM, no tokens.
+  G2. at init it IS the fno-time spatial_mamba model at the same seed: same
+      RNG after construction, the fno-time keys in order then offset_proj.*,
+      every shared tensor equal, offset_proj zero, max|diff| == 0 (also with
+      every shared weight perturbed and offset_proj kept at zero).
+  G3. s_l does not depend on t: same y, two t, capture_sources max|diff| == 0
+      (non-zero s; the FNO t_emb does move).
+  G4. signatures: offset-class (current, and legacy without offset_bias /
+      time_embed / fno_init) and fno-time (current, and legacy without
+      fno_init) refused by this config, and this one refused by theirs; it
+      differs from offset-class in time_embed only.
+
 Run from the repo root:
     PYTHONPATH=. python tests/test_fno_time_cpu.py
 """
@@ -573,5 +591,100 @@ print(f"F4 {os.path.basename(MATCHED)}: train == eval build_model, {EXPECTED_PAR
       "signatures matched <-> fno-time refused both ways, a fno-time signature without fno_init "
       "matches fno-time and is refused by matched; matched + sinusoidal raises; spatial_global "
       "passes fno_init through")
+
+
+# ═══ G. offset-class + fno-time in one run ══════════════════════════════════
+from src.models.spatial_global import SpatialOffsetSSM                       # noqa: E402
+
+COMBO = "configs/tiny_imagenet/jit-s2-spatial-nogate-offset-class-fno-time.yaml"
+OC = "configs/tiny_imagenet/jit-s2-spatial-nogate-offset-class.yaml"
+OC_PARAMS = 30_865_764
+COMBO_PARAMS = OC_PARAMS - 246_528 + FNO_PARAMS
+assert COMBO_PARAMS == 30_733_444
+
+
+def load_yaml(rel):
+    return yaml.safe_load(open(os.path.join(REPO_ROOT, rel), encoding="utf-8"))
+
+
+cfg_c, cfg_oc = load_yaml(COMBO), load_yaml(OC)
+expect = load_yaml(OC)
+expect["experiment"]["name"] = "jit-s2-spatial-tinyin-nogate-offset-class-fno-time"
+expect["checkpoint"]["output_dir"] = "experiments/tiny_imagenet/jit-s2-spatial-nogate-offset-class-fno-time"
+expect["model"]["time_embed"] = "fno"
+assert cfg_c == expect and "fno_init" not in cfg_c["model"]
+assert cfg_c["experiment"]["seed"] == seed
+
+# G1. both build_models, count, structure
+torch.manual_seed(seed)
+m_f0 = bm_eval(cfg_f).eval()                      # fresh fno-time model
+rng_f0 = torch.get_rng_state()
+torch.manual_seed(seed)
+m_c = bm_eval(cfg_c).eval()
+assert torch.equal(rng_f0, torch.get_rng_state()), "the combined build moved the RNG"
+torch.manual_seed(seed)
+m_ct = bm_train(cfg_c).eval()
+sd_c, sd_ct = m_c.state_dict(), m_ct.state_dict()
+assert list(sd_c) == list(sd_ct) and all(torch.equal(sd_c[k], sd_ct[k]) for k in sd_c)
+del m_ct, sd_ct
+assert n_params(m_c) == COMBO_PARAMS, n_params(m_c)
+assert type(m_c).__name__ == "JiTSpatialGlobal" and m_c.global_source == "linear_class"
+assert isinstance(m_c.t_embedder, FNOTimestepEmbedder) and m_c.fno_init == "mpdit"
+assert m_c.global_len == m_c.in_context_len == 0 and not any("incontext" in k for k in sd_c)
+assert [type(b.mixer).__name__ for b in m_c.blocks] == \
+    ["StructureAwareSSM"] * 4 + ["SpatialOffsetSSM"] * 8
+assert all(isinstance(b.mixer, SpatialOffsetSSM) for b in m_c.blocks[4:])
+print(f"G1 {os.path.basename(COMBO)}: offset-class + time_embed fno only; train == eval "
+      f"build_model, {COMBO_PARAMS:,} params ({OC_PARAMS:,} - 246,528 + {FNO_PARAMS:,}); FNO "
+      "t_embedder (mpdit), blocks 4-11 SpatialOffsetSSM, no tokens")
+
+# G2. at init == the fno-time model
+sd_f0 = m_f0.state_dict()
+new_keys = [f"offset_proj.{k}.weight" for k in range(8)]
+assert list(sd_c) == list(sd_f0) + new_keys, "key order differs from fno-time + offset_proj"
+assert all(torch.equal(sd_f0[k], sd_c[k]) for k in sd_f0)
+assert all(torch.count_nonzero(g.weight) == 0 for g in m_c.offset_proj)
+g = torch.Generator().manual_seed(11)
+NCls = cfg_c["model"]["num_classes"]
+xg = torch.randn(3, 3, 64, 64, generator=g)
+tg = torch.rand(3, generator=g)
+yg = torch.tensor([0, 57, NCls])                            # null class included
+with torch.no_grad():
+    assert maxdiff(m_f0(xg, tg, yg), m_c(xg, tg, yg)) == 0
+    perturb(m_f0, 0.05)
+    missing, unexpected = m_c.load_state_dict(m_f0.state_dict(), strict=False)
+    assert not unexpected and sorted(missing) == sorted(new_keys), (missing, unexpected)
+    assert all(torch.count_nonzero(g_.weight) == 0 for g_ in m_c.offset_proj)
+    out_c = m_c(xg, tg, yg)
+    assert out_c.abs().sum() > 0 and maxdiff(m_f0(xg, tg, yg), out_c) == 0
+print("G2 at init == fno-time (spatial_mamba) at the same seed: same RNG, its keys in order + "
+      "offset_proj.*, every shared tensor equal, offset_proj zero, max|diff| == 0 (also with "
+      "every shared weight perturbed)")
+
+# G3. s_l independent of t
+with torch.no_grad():
+    for gen in m_c.offset_proj:
+        gen.weight.add_(0.05 * torch.randn_like(gen.weight))
+t1 = torch.tensor([0.10, 0.45, 0.80])
+t2 = torch.tensor([0.70, 0.95, 0.20])
+s1, s2 = m_c.capture_sources(t1, yg), m_c.capture_sources(t2, yg)
+assert s1.shape == (3, 8, 384) and s1.abs().sum() > 0
+assert maxdiff(s1, s2) == 0
+with torch.no_grad():
+    assert maxdiff(m_c.t_embedder(t1), m_c.t_embedder(t2)) > 1e-3
+print("G3 s_l: same y at another t, capture_sources max|diff| == 0 in every block (non-zero s; "
+      "the FNO t_emb moves)")
+
+# G4. signatures
+sig_c, sig_oc = model_signature(cfg_c), model_signature(cfg_oc)
+assert set(sig_c) == set(sig_oc) and {k for k in sig_c if sig_c[k] != sig_oc[k]} == {"time_embed"}
+legacy_oc = {k: v for k, v in sig_oc.items() if k not in ("offset_bias", "time_embed", "fno_init")}
+assert check_model_signature({"model_signature": sig_c}, cfg_c) is True
+assert check_model_signature({"model_signature": legacy_oc}, cfg_oc) is True
+for saved in (sig_oc, legacy_oc, sig_f, legacy_f):
+    assert refused(saved, cfg_c), saved.get("model")
+assert refused(sig_c, cfg_oc) and refused(sig_c, cfg_f)
+print("G4 signatures: offset-class (current / legacy) and fno-time (current / legacy) refused by "
+      "this config and vice versa; it differs from offset-class in time_embed only")
 
 print("PASS")

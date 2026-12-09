@@ -601,6 +601,7 @@ A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` chan
 |---|---|
 | `jit-s2-spatial-nogate-fno-time` (no-gate + `time_embed: fno`) | 29,553,796 (29,686,116 − 246,528 + 114,208) |
 | `jit-s2-spatial-nogate-fno-time-matched` (+ `fno_init: matched`) | 29,553,796 |
+| `jit-s2-spatial-nogate-offset-class-fno-time` (`spatial_global`: offset-class + `time_embed: fno`, mpdit; at init == fno-time, test G) | 30,733,444 |
 
 The notebooks `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-fno-time.ipynb` (RUN `exp_spatial_fnotime`, TAG `spatial-fnotime`) and `…-fno-time-matched.ipynb` (RUN `exp_spatial_fnomatched`, TAG `spatial-fnomatched`) each do three things:
 - runs the CPU test and the GPU check;
@@ -873,6 +874,7 @@ trains that class-only offset from scratch.
 | Tiny-IN config | params | notebook (tag) |
 |---|---|---|
 | `jit-s2-spatial-nogate-offset-class` | 30,865,764 | `…-tinyin-nogate-offset-class.ipynb` (`spatial-offset-class`) |
+| `jit-s2-spatial-nogate-offset-class-fno-time` (+ `time_embed: fno`, see the FNO section) | 30,733,444 | `…-tinyin-nogate-offset-class-fno-time.ipynb` (`spatial-offsetclass-fno`, RUN `exp_spatial_offsetclass_fno`, CFG sweep cell) |
 
 ImageNet-256 B/16: `configs/imagenet/jit-b16-spatial-nogate-offset-class-imagenet.yaml` (123,294,756 params, builder check in H below), launched as MODEL `spatial-nogate-b16-offset-class` by `scripts/aris/submit_imagenet.sh`.
 

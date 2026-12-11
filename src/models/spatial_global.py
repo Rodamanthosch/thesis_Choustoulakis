@@ -57,8 +57,9 @@ the raw in_proj output (no conv, no SiLU): these get the centre tap + bias and
 SiLU (spatial_mamba's token_conv convention for the aux tokens), so u^e lives on
 the same distribution as the image u that v = Delta * u is built from.
 
-global_source="linear" is the token-free control: no condition tokens at all
-(global_len 0, scan length H*W in every block); each block l >= global_start
+global_source="linear" is the token-free control: no global condition tokens
+(global_len 0; scan length H*W in every block unless in-context tokens are
+added, see below); each block l >= global_start
 adds its own offset s_l = W_l SiLU(c) (c = t_emb + y_emb, the adaLN vector;
 W_l zero-init, no bias: spatial_mamba's CANGenerator) where the token path adds
 a_xe * S, i.e. h = SASF(x + s_l) (SpatialOffsetSSM). At zero-init it computes
@@ -76,6 +77,16 @@ s_l = g_l(input) + b_l, b_l = offset_bias[k] a raw (d_inner,) Parameter,
 zero-init (no random numbers), 1-D (no weight decay), added in the
 generator's dtype (fp32 or above). The freeze tables see s_l with b_l in it.
 
+In-context class tokens inside the scan (offset sources only; in_context_len /
+in_context_start / in_context_content "class" / in_context_positions): exactly
+spatial_mamba's in-context class tokens -- [y_emb + slot] prepended once at
+block in_context_start, each scanned just before its grid cell as the raw
+in_proj output (no DWConv, no SiLU), LPU centre tap, stripped after the last
+block. s_l is added to the GRID states only, before SASF; a token's output is
+C h + D u of its own state, without the offset and without fusion. At zero-init
+it computes JiTSpatialMamba with the same tokens exactly. The global tokens
+(global_len > 0) cannot be combined with them: both use the same slots.
+
 Eval ablation set_global_freeze("all" | "class" | "time") replaces the image's
 anchor source (S_l for the tokens, s_l for the linear source) by an average of
 S_l(t, y): over t and the real classes, over the real classes at the sample's
@@ -85,8 +96,9 @@ source in write-only mode (in full mode S depends on the image through G).
 The anchor source reaches the mixer through the block's `can` slot (CAN is
 asserted off in this model): None, or a (B, d_inner) tensor.
 
-Proven by tests/test_spatial_global_cpu.py and
-tests/test_spatial_global_freeze_offset_cpu.py; scripts/check_spatial_global_cuda.py
+Proven by tests/test_spatial_global_cpu.py,
+tests/test_spatial_global_freeze_offset_cpu.py and
+tests/test_spatial_offset_class_cpu.py (J-O: the in-scan tokens); scripts/check_spatial_global_cuda.py
 is the GPU check.
 """
 
@@ -220,25 +232,42 @@ class SpatialGlobalSSM(StructureAwareSSM):
 class SpatialOffsetSSM(StructureAwareSSM):
     """StructureAwareSSM (d_state 1, no tokens) whose scan states are offset by
     a per-sample vector s (B, d_inner) BEFORE SASF: h = SASF(x + s), y = C h +
-    D u. The token-free control of global_source="linear" / "linear_class":
-    s = W_l SiLU(c) (resp. W_l SiLU(y_emb)) is computed by the model and arrives through the block's `can` slot. Same
-    parameters as StructureAwareSSM; s = 0 is StructureAwareSSM.forward
-    exactly (the same operations, plus + 0)."""
+    D u. The mixer of global_source="linear" / "linear_class": s = W_l SiLU(c)
+    (resp. W_l SiLU(y_emb)) is computed by the model and arrives through the
+    block's `can` slot. Same parameters as StructureAwareSSM; s = 0 is
+    StructureAwareSSM.forward exactly (the same operations, plus + 0).
+
+    in_context_positions: StructureAwareSSM's in-context tokens, unchanged. x
+    may carry P = len(positions) tokens in front of the grid, each scanned just
+    before its cell (raw in_proj output, no conv, no SiLU). The offset is added
+    to the grid states only; a token's output is C h + D u of its own state (no
+    offset, not fused), so it does not depend on s."""
     def __init__(self, d_model, d_conv=3, expand=1, gate=True, dilations=(1, 3, 5),
-                 proj_drop=0.0):
+                 proj_drop=0.0, in_context_positions=()):
         super().__init__(d_model=d_model, d_state=1, d_conv=d_conv, expand=expand,
-                         gate=gate, dilations=dilations, proj_drop=proj_drop)
+                         gate=gate, dilations=dilations, proj_drop=proj_drop,
+                         in_context_positions=in_context_positions)
 
     def terms(self, x, H, W, s):
         """dict: z, u_g, dt, B_x, C_x, states (the kernel's), anchor (s as
-        (B, d_inner, 1)), h (fused offset states), y_g (before the output norm)."""
+        (B, d_inner, 1)), h (fused offset states), y_g (before the output norm),
+        all over the GRID rows in row-major order (z: every row). With P
+        in-context tokens also their rows: u_e, C_e, states_e, y_e."""
         B, L, _ = x.shape
         d_inner, HW = self.d_inner, H * W
-        assert L == HW, "SpatialOffsetSSM takes the grid only; got L=%d for %dx%d" % (L, H, W)
+        P = L - HW                     # in-context tokens in front of the grid
+        assert P in (0, len(self.in_context_positions)), (
+            "SpatialOffsetSSM got %d tokens for a %dx%d grid; expected the grid plus "
+            "0 or %d in-context tokens" % (L, H, W, len(self.in_context_positions)))
         xz = self.in_proj(x)
         u, z = xz.chunk(2, dim=-1) if self.gate else (xz, None)
+        if P:                          # tokens: raw in_proj output, no conv, no SiLU
+            u_e, u = u[:, :P].transpose(1, 2), u[:, P:]
         u = u.view(B, H, W, d_inner).permute(0, 3, 1, 2).contiguous()
         u = self.act(self.conv2d(u)).reshape(B, d_inner, HW)                   # (B, d_inner, HW)
+        if P:                          # each token just before its cell, in scan order
+            order, inv = self._scan_order(HW, u.device)
+            u = torch.cat([u_e.to(u.dtype), u], dim=-1)[..., order]            # (B, d_inner, P+HW)
         x_dbl = torch.einsum("bdl,od->bol", u, self.x_proj_weight)
         dt_r, B_ssm, C_ssm = torch.split(x_dbl, [self.dt_rank, 1, 1], dim=1)
         dt = torch.einsum("brl,dr->bdl", dt_r, self.dt_projs_weight)
@@ -251,20 +280,31 @@ class SpatialOffsetSSM(StructureAwareSSM):
             delta_bias=self.dt_projs_bias.to(ct),
             delta_softplus=True,
             return_last_state=False,
-        )                                                                      # (B, d_inner, HW)
+        )                                                                      # (B, d_inner, P+HW)
+        if P:                          # back to [tokens, grid]; the offset and SASF: grid only
+            states, u, dt, B_ssm, C_ssm = (a[..., inv] for a in (states, u, dt, B_ssm, C_ssm))
+            states_e, states = states[..., :P], states[..., P:].contiguous()
         with torch.autocast(device_type=x.device.type, enabled=False):
             anchor = s.to(ct)[..., None]                                       # (B, d_inner, 1)
             anchored = (states.to(ct) + anchor).to(states.dtype)
         h = self.state_fusion(anchored.view(B, d_inner, H, W)).reshape(B, d_inner, HW)
-        y_g = h * C_ssm + u * self.Ds.view(-1, 1)
-        return dict(z=z, u_g=u, dt=dt, B_x=B_ssm, C_x=C_ssm, states=states,
-                    anchor=anchor, h=h, y_g=y_g)
+        if not P:
+            y_g = h * C_ssm + u * self.Ds.view(-1, 1)
+            return dict(z=z, u_g=u, dt=dt, B_x=B_ssm, C_x=C_ssm, states=states,
+                        anchor=anchor, h=h, y_g=y_g)
+        # Observation on all rows at once, as StructureAwareSSM (same dtypes)
+        y = torch.cat([states_e, h], dim=-1) * C_ssm + u * self.Ds.view(-1, 1)
+        return dict(z=z, u_g=u[..., P:], dt=dt[..., P:], B_x=B_ssm[..., P:],
+                    C_x=C_ssm[..., P:], states=states, anchor=anchor, h=h, y_g=y[..., P:],
+                    u_e=u[..., :P], C_e=C_ssm[..., :P], states_e=states_e, y_e=y[..., :P])
 
     def forward(self, x, H, W, can=None):
-        """x: (B, H*W, D); `can` is the offset s (B, d_inner) (required)."""
+        """x: (B, [P +] H*W, D) -> same shape; `can` is the offset s
+        (B, d_inner) (required)."""
         assert torch.is_tensor(can), "SpatialOffsetSSM needs its offset s in the can slot"
         t = self.terms(x, H, W, can)
-        y = self.out_norm(t["y_g"].transpose(1, 2))
+        y = torch.cat([t["y_e"], t["y_g"]], dim=-1) if "y_e" in t else t["y_g"]
+        y = self.out_norm(y.transpose(1, 2))
         if t["z"] is not None:
             y = y * F.silu(t["z"])
         return self.proj_drop(self.out_proj(y))
@@ -285,12 +325,15 @@ class JiTSpatialGlobal(JiTSpatialMamba):
     SpatialOffsetSSM and adds offset_proj[k] (zero-init W_l SiLU(c)); and
     global_source="linear_class" builds the same modules but feeds the
     generators SiLU(y_emb) (class only). offset_bias=True (offset sources
-    only) adds offset_bias[k], a zero-init b_l: s_l = g_l(.) + b_l. See the module docstring,
-    set_global_freeze for the eval ablation.
+    only) adds offset_bias[k], a zero-init b_l: s_l = g_l(.) + b_l. The offset
+    sources also take JiTSpatialMamba's in-context class tokens (in_context_len
+    / _start / _content / _positions, passed through unchanged; independent of
+    global_start). See the module docstring, set_global_freeze for the eval
+    ablation.
 
-    spatial_mamba's other token / conditioning options are accepted only to be
-    asserted off, so a config that sets one fails loudly instead of being
-    silently ignored.
+    spatial_mamba's other token / conditioning options (and, for the token
+    source, the in_context_* ones) are accepted only to be asserted off, so a
+    config that sets one fails loudly instead of being silently ignored.
     """
     def __init__(
         self,
@@ -322,10 +365,13 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         global_source="tokens",        # "linear": no tokens, s_l = W_l SiLU(c) instead;
                                        # "linear_class": s_l = W_l SiLU(y_emb)
         offset_bias=False,             # offset sources: s_l += b_l (zero-init, per block)
-        # ── spatial_mamba options: accepted ONLY to be asserted off ──
+        # ── in-context class tokens in the scan: offset sources only (the
+        #    token source asserts them off) ──
         in_context_len=0,
-        in_context_positions=None,
+        in_context_positions=None,     # [[row, col], ...]: scanned just before that cell
         in_context_content="class",
+        in_context_start=0,
+        # ── spatial_mamba options: accepted ONLY to be asserted off ──
         aux_tokens="none",
         dwconv_can=False,
         sasf_can=False,
@@ -339,8 +385,6 @@ class JiTSpatialGlobal(JiTSpatialMamba):
         fno_init="mpdit",              # "mpdit" | "matched" (time_embed fno only)
     ):
         off = {
-            "in_context_len": (in_context_len, 0),
-            "in_context_positions": (in_context_positions, None),
             "in_context_content": (in_context_content, "class"),
             "aux_tokens": (aux_tokens, "none"),
             "dwconv_can": (bool(dwconv_can), False),
@@ -351,6 +395,14 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             "register_ca_mode": (register_ca_mode, "none"),
             "register_lpu": (register_lpu, "legacy"),
         }
+        if global_source not in OFFSET_SOURCES:      # the global tokens use the same slots
+            off.update({
+                "in_context_len": (in_context_len, 0),
+                "in_context_start": (in_context_start, 0),
+                "in_context_positions": (in_context_positions, None),
+            })
+        assert isinstance(in_context_len, int) and not isinstance(in_context_len, bool) \
+            and in_context_len >= 0, "in_context_len must be an int >= 0; got %r" % (in_context_len,)
         for key, (value, default) in off.items():
             assert value == default, (
                 "model=spatial_global does not support %s=%r: the pairing with the "
@@ -391,9 +443,12 @@ class JiTSpatialGlobal(JiTSpatialMamba):
             d_state=1, d_conv=d_conv, expand=expand, gate=gate,
             sasf_dilations=sasf_dilations, lpu=lpu, grad_checkpoint=grad_checkpoint,
             ffn=ffn, norm=norm, derf_alpha_init=derf_alpha_init,
-            in_context_len=global_len,
-            in_context_start=global_start if global_len > 0 else 0,
-            in_context_content="class", in_context_positions=None,
+            # the global tokens' slots, or (offset sources) the in-scan class tokens
+            in_context_len=global_len if global_source == "tokens" else in_context_len,
+            in_context_start=((global_start if global_len > 0 else 0)
+                              if global_source == "tokens" else in_context_start),
+            in_context_content="class",
+            in_context_positions=in_context_positions,       # None for the token source
             time_embed=time_embed,
             fno_init=fno_init,
         )
@@ -406,7 +461,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
 
         if global_source in OFFSET_SOURCES:
             # Same fork as the token path: the shared weights and the RNG state
-            # after construction equal the no-gate baseline's at the same seed.
+            # after construction equal those of JiTSpatialMamba (with the same
+            # in-context tokens, if any) at the same seed.
             # The offset generators are raw zero Parameters: no random numbers.
             with torch.random.fork_rng(devices=[]):
                 for i in range(global_start, depth):
@@ -414,7 +470,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
                     old = block.mixer
                     new = SpatialOffsetSSM(
                         hidden_size, d_conv=d_conv, expand=expand, gate=gate,
-                        dilations=sasf_dilations, proj_drop=old.proj_drop.p)
+                        dilations=sasf_dilations, proj_drop=old.proj_drop.p,
+                        in_context_positions=old.in_context_positions)
                     new = new.to(device=old.in_proj.weight.device)
                     new.load_state_dict(old.state_dict(), strict=True)
                     block.mixer = new
@@ -480,8 +537,8 @@ class JiTSpatialGlobal(JiTSpatialMamba):
 
     def _forward_global(self, x, t, y, sources=None):
         """JiTSpatialMamba.forward's loop (class-token insertion / strip for the
-        token source; no aux tokens or CAN, both asserted off) with block i >=
-        global_start given sources[:, i - global_start] in its can slot.
+        token source or the in-context tokens; no aux tokens or CAN, both
+        asserted off) with block i >= global_start given sources[:, i - global_start] in its can slot.
         sources None: _anchor_sources(c, t, y, y_emb)."""
         t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y)

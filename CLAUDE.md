@@ -765,7 +765,8 @@ The **last block** (`depth − 1`, `emit_tokens=False`) holds `alpha_xe` only:
 
 **Guards.**
 - Every other spatial_mamba token / conditioning option is accepted only to be
-  asserted off: `in_context_len/positions/content`, `aux_tokens`, `dwconv_can`,
+  asserted off: `in_context_len/start/positions/content` (token source only; the
+  offset sources take them, content `class`), `aux_tokens`, `dwconv_can`,
   `sasf_can`, `ssm_norm`, `feature_rope`, `sasf_state_kernels` ≠ shared, and
   `d_state` ≠ 1. `build_model` passes them, so a config that sets one fails.
 - There is no softmax mode: at d_state 1 its logits `C_t·B^e_m` are products of
@@ -875,6 +876,7 @@ trains that class-only offset from scratch.
 |---|---|---|
 | `jit-s2-spatial-nogate-offset-class` | 30,865,764 | `…-tinyin-nogate-offset-class.ipynb` (`spatial-offset-class`) |
 | `jit-s2-spatial-nogate-offset-class-fno-time` (+ `time_embed: fno`, see the FNO section) | 30,733,444 | `…-tinyin-nogate-offset-class-fno-time.ipynb` (`spatial-offsetclass-fno`, RUN `exp_spatial_offsetclass_fno`, CFG sweep cell) |
+| `jit-s2-spatial-nogate-offset-class-incontext-class3` (+ class3's `in_context_*` keys: 3 class tokens in the scan from block 4, L = 67; the offset is added to the grid states only, the tokens are exactly class3's; at zero-init == class3, tests J–O of `test_spatial_offset_class_cpu.py`; GPU check `--config offset-class-incontext-class3`) | 30,866,916 | `…-tinyin-nogate-offset-class-incontext-class3.ipynb` (`spatial-offsetclass-tok3`, RUN `exp_spatial_offsetclass_tok3`, CFG sweep cell) |
 
 ImageNet-256 B/16: `configs/imagenet/jit-b16-spatial-nogate-offset-class-imagenet.yaml` (123,294,756 params, builder check in H below), launched as MODEL `spatial-nogate-b16-offset-class` by `scripts/aris/submit_imagenet.sh`.
 

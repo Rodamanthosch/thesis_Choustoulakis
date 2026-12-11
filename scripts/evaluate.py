@@ -214,10 +214,12 @@ def build_model(cfg):
             offset_bias=m.get("offset_bias", False),
             time_embed=m.get("time_embed", "sinusoidal"),
             fno_init=m.get("fno_init", "mpdit"),
-            # spatial_mamba options: passed only so JiTSpatialGlobal can assert them off
+            # in-context class tokens in the scan (offset sources only; asserted off otherwise)
             in_context_len=m.get("in_context_len", 0),
+            in_context_start=m.get("in_context_start", 0),
             in_context_positions=m.get("in_context_positions", None),
             in_context_content=m.get("in_context_content", "class"),
+            # spatial_mamba options: passed only so JiTSpatialGlobal can assert them off
             aux_tokens=m.get("aux_tokens", "none"),
             dwconv_can=m.get("dwconv_can", False),
             sasf_can=m.get("sasf_can", False),

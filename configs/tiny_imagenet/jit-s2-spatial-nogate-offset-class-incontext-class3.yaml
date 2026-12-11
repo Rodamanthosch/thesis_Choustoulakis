@@ -1,0 +1,94 @@
+# ============================================================
+# JiT-S2-Spatial-Global (model: spatial_global) on Tiny-ImageNet 64x64 -- offset-class + 3 in-scan class tokens
+# ------------------------------------------------------------
+# Two single-change runs that beat the no-gate base, trained together:
+# jit-s2-spatial-nogate-offset-class.yaml plus the four in_context_* keys of
+# jit-s2-spatial-nogate-incontext-class3.yaml.
+#   - class-only state offset: blocks 4..11 add s_l = W_l SiLU(y_emb) to the
+#     GRID scan states before SASF (h = SASF(x + s_l), y = C h + D u), W_l a
+#     zero-init 384x384 matrix without bias;
+#   - 3 class tokens [y_emb + slot] inside the one row-major scan, just before
+#     cells (0, 3), (3, 3), (7, 3), from block 4, stripped before the final
+#     layer. Exactly class3's: raw in_proj output (no DWConv / SiLU), LPU
+#     centre tap, states not fused by SASF, and no offset: a token's output is
+#     C h + D u of its own state. Scan length 64 -> 67 in blocks 4..11.
+# Sinusoidal time embedding. t reaches the model through adaLN only.
+#
+# FID-10K at CFG 2.5 (100 epochs): no-gate base 93.95 | class3 92.66 |
+# offset-class 89.26. At init this model IS jit-s2-spatial-nogate-incontext-
+# class3.yaml (same weights and RNG at the same seed, offset_proj zero;
+# tests/test_spatial_offset_class_cpu.py K, O).
+# Params 30,865,764 + 3 x 384 = 30,866,916. --global_freeze: time is the
+# identity (refused), class == all; only the grid offset is frozen.
+# ============================================================
+
+experiment:
+  name: jit-s2-spatial-tinyin-nogate-offset-class-incontext-class3
+  model: spatial_global
+  dataset: imagenet
+  data_dir: ./data/tiny-imagenet-200
+  seed: 42
+
+model:
+  input_size: 64
+  patch_size: 8
+  in_channels: 3
+  hidden_size: 384
+  depth: 12
+  num_heads: 6
+  mlp_ratio: 4.0                    # FFN width: h = int(mlp_ratio * D * 2/3) = 1024
+  bottleneck_dim: 128
+  num_classes: 200
+  attn_drop: 0.0
+  proj_drop: 0.0
+  d_state: 1                        # Spatial-Mamba (and VMamba-T) setting; required
+  d_conv: 3
+  expand: 1                         # param-matched to VMamba-T (paper uses 2)
+  gate: false                       # true: LN(y)*SiLU(z) (paper Fig. 4) | false: no z branch
+  sasf_dilations: [1, 2, 3]         # SASF on the 8x8 grid; paper [1, 3, 5] for 16x16 (256px)
+  lpu: zero                         # Local Perception Units before mixer & FFN: none | zero | paper
+  # -- global state offset (spatial_global, class only; grid states only) --
+  global_source: linear_class       # tokens | linear: W_l SiLU(c) | linear_class: W_l SiLU(y_emb)
+  global_len: 0                     # linear: no GLOBAL tokens (required); in-scan tokens below
+  global_start: 4                   # offsets in blocks 4-11 (blocks 0-3 plain)
+  global_readback: false            # linear: required false (nothing to read back)
+  # -- in-context class tokens, as jit-s2-spatial-nogate-incontext-class3 --
+  in_context_len: 3                 # one token per position below
+  in_context_start: 4               # prepended at block 4 (blocks 0-3 pure grid)
+  in_context_content: class         # only class is ported
+  in_context_positions: [[0, 3], [3, 3], [7, 3]]   # [row, col]: scanned just before that cell
+  # -- FFN variant (orthogonal to the arms) --
+  ffn: swiglu                  # swiglu | convglu | glumbconv
+
+training:
+  epochs: 100
+  batch_size: 128
+  warmup_epochs: 5
+  blr: 5.0e-5
+  optimizer: adamw
+  betas: [0.9, 0.95]
+  weight_decay: 0.0
+  ema_decay1: 0.9999
+  ema_decay2: 0.9996
+  amp: true
+
+diffusion:
+  P_mean: -0.8
+  P_std: 0.8
+  t_eps: 0.05
+  noise_scale: 1.0
+
+cfg:
+  label_drop_prob: 0.1
+  cfg_scale: 2.5
+  cfg_interval: [0.1, 1.0]
+
+sampling:
+  method: heun
+  steps: 50
+
+checkpoint:
+  save_last_freq: 5
+  save_archive_freq: 25
+  resume_from: null
+  output_dir: experiments/tiny_imagenet/jit-s2-spatial-nogate-offset-class-incontext-class3

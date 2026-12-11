@@ -39,6 +39,11 @@ offset is s_l = g_l(.) + b_l, and
   b_over_s    ||b_l|| / ||s_l||: the share of the constant bias in the offset
               (NaN for the token source and for offsets without a bias)
 
+In-context class tokens in the scan (offset sources with in_context_len > 0):
+every metric uses the GRID rows only -- r_xe compares the two reads of the
+H*W image cells, whose scan states still contain what the tokens wrote. The
+token rows get no offset, so they enter no metric (tok_read stays NaN).
+
 Outputs in --out-dir:
   global_ratio.csv      block, t: each metric's mean / std / min / max over the
                         real classes, and the null class's value

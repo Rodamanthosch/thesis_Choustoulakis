@@ -522,7 +522,7 @@ d_inner = KW["hidden_size"]                                              # expan
 assert n_params(linear_model()) - n_params(JiTSpatialMamba(**KW)) == NB * KW["hidden_size"] * d_inner
 bad = [dict(global_len=3), dict(global_readback=True), dict(global_source="mlp"),
        dict(global_start=KW["depth"]), dict(global_start=-1), dict(dwconv_can=True),
-       dict(in_context_len=2), dict(d_state=2)]
+       dict(in_context_len=2, in_context_content="time_class"), dict(d_state=2)]
 for kw in bad:
     args = dict(KW, global_len=0, global_start=START, global_readback=False,
                 global_source="linear")

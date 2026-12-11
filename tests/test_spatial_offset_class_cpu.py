@@ -49,6 +49,20 @@ Checks:
       for every class (null included); r_xe / s_norm / class_frac finite;
       g_over_s / tok_read NaN.
 
+In-context class tokens inside the scan with an offset source (in_context_*;
+the run jit-s2-spatial-nogate-offset-class-incontext-class3):
+  J.  tokens off: linear / linear_class (gate, bias) and the global token
+      source are bit-identical to the commit before them (pinned 17ebee5;
+      OFFSET_TOKENS_REFERENCE=<rev> overrides), frozen forwards included.
+  K.  at zero-init == JiTSpatialMamba with the same tokens at the same seed
+      (RNG, keys, output == 0, also with the shared weights perturbed), with
+      the tokens joining before, at and after global_start.
+  L.  SpatialOffsetSSM with tokens == a naive float64 transcription (offset on
+      the grid states only); s = 0 == StructureAwareSSM with the same tokens.
+  M.  another s moves every grid row and no token row of that mixer.
+  N.  freeze all / class, the diagnostic and the gradients with tokens.
+  O.  guards, the YAML, both build_models, 30,866,916 params, signatures.
+
 Run from the repo root:
     PYTHONPATH=. python tests/test_spatial_offset_class_cpu.py
 """
@@ -112,7 +126,8 @@ if "mamba_ssm" not in sys.modules:
     sys.modules["mamba_ssm.ops"] = ops
     sys.modules["mamba_ssm.ops.selective_scan_interface"] = iface
 
-from src.models.spatial_mamba import JiTSpatialMamba, logit_normal_nodes   # noqa: E402
+from src.models.spatial_mamba import (JiTSpatialMamba, StructureAwareSSM,  # noqa: E402
+                                      logit_normal_nodes)
 from src.models.spatial_global import (SpatialOffsetSSM, JiTSpatialGlobal,  # noqa: E402
                                        GLOBAL_SOURCES, OFFSET_SOURCES)
 from src.primitives import TimestepEmbedder                                  # noqa: E402
@@ -342,7 +357,7 @@ n_lc, n_lin = n_params(offset_model()), n_params(offset_model("linear"))
 assert n_lc == n_lin == n_params(JiTSpatialMamba(**KW)) + NB * KW["hidden_size"] * d_inner
 bad = [dict(global_len=3), dict(global_readback=True), dict(global_start=KW["depth"]),
        dict(global_start=-1), dict(dwconv_can=True), dict(sasf_can=True),
-       dict(in_context_len=2), dict(d_state=2)]
+       dict(in_context_len=2, in_context_content="time_class"), dict(d_state=2)]
 for kw in bad:
     args = dict(KW, global_len=0, global_start=START, global_readback=False,
                 global_source="linear_class")
@@ -559,5 +574,321 @@ for m in ("g_over_s", "tok_read"):
     assert torch.isnan(torch.from_numpy(res[m])).all(), m
 print(f"I  diagnostic on linear_class: max time_frac {tf.max().item():.1e} (null included); "
       "r_xe, s_norm, class_frac finite (class_frac > 0); g_over_s / tok_read NaN")
+
+# ═══ J. in-context tokens off: bit-identical to the commit before them ══════
+REF_T = os.environ.get("OFFSET_TOKENS_REFERENCE", "17ebee5")
+try:
+    ref_src = subprocess.run(["git", "show", f"{REF_T}:src/models/spatial_global.py"],
+                             cwd=REPO_ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+except Exception as e:                                      # pragma: no cover
+    print(f"J  SKIPPED (git show {REF_T} failed: {e})")
+    ref_src = None
+if ref_src is not None:
+    ref_mod = types.ModuleType("ref_spatial_global_tokens")
+    exec(compile(ref_src, f"{REF_T}:src/models/spatial_global.py", "exec"), ref_mod.__dict__)
+    x, t, y = inputs()
+    builds = [("linear", lambda c: offset_model("linear", cls=c)),
+              ("linear_class", lambda c: offset_model(cls=c)),
+              ("linear_class gate", lambda c: offset_model(cls=c, gate=True)),
+              ("linear_class bias", lambda c: offset_model(cls=c, offset_bias=True)),
+              ("tokens full", lambda c: tokens_model("full", 3, cls=c)),
+              ("tokens write-only", lambda c: tokens_model("writeonly", 3, cls=c)),
+              ("tokens M 0", lambda c: tokens_model("full", 0, cls=c))]
+    for name, build in builds:
+        ref = build(ref_mod.JiTSpatialGlobal)
+        rng_ref = torch.get_rng_state()
+        new = build(JiTSpatialGlobal)
+        assert torch.equal(rng_ref, torch.get_rng_state()), name
+        sd_r, sd_n = ref.state_dict(), new.state_dict()
+        assert list(sd_r) == list(sd_n) and all(torch.equal(sd_r[k], sd_n[k]) for k in sd_r), name
+        perturb(ref, 0.1)
+        new.load_state_dict(ref.state_dict(), strict=True)
+        with torch.no_grad():
+            assert maxdiff(ref(x, t, y), new(x, t, y)) == 0, name
+            for mode in ("all", "class") if name.startswith("linear") else ():
+                for m in (ref, new):
+                    m.set_global_freeze(mode, P_mean=PM, P_std=PS, n_nodes=NODES)
+                assert maxdiff(ref(x, t, y), new(x, t, y)) == 0, (name, mode)
+                for m in (ref, new):
+                    m.set_global_freeze(None)
+    print(f"J  in-context tokens off == {REF_T} for {len(builds)} builds (linear, linear_class, "
+          "gate, bias, global tokens): same keys, init, RNG; max|diff| == 0 perturbed, frozen "
+          "all / class forwards too")
+
+# ═══ K. zero-init with tokens IS JiTSpatialMamba with the same tokens ═══════
+CELLS = [[0, 1], [2, 1], [3, 1]]
+TOK = dict(in_context_len=3, in_context_content="class", in_context_positions=CELLS)
+P = len(CELLS)
+x, t, y = inputs()
+# the tokens join at the offsets' first block, before it and after it
+for gate, ic_start in ((False, START), (True, START), (False, 0), (False, START + 1)):
+    kw = dict(TOK, in_context_start=ic_start)
+    torch.manual_seed(0)
+    base = JiTSpatialMamba(**dict(KW, gate=gate), **kw)
+    rng_base = torch.get_rng_state()
+    lc = offset_model(gate=gate, **kw)
+    assert torch.equal(rng_base, torch.get_rng_state()), "the build moved the RNG"
+    sd_b, sd_c = base.state_dict(), lc.state_dict()
+    assert list(sd_c) == list(sd_b) + [f"offset_proj.{k}.weight" for k in range(NB)]
+    assert all(torch.equal(sd_b[k], sd_c[k]) for k in sd_b)
+    assert all(torch.count_nonzero(g.weight) == 0 for g in lc.offset_proj)
+    assert [type(b.mixer).__name__ for b in lc.blocks] == \
+        ["StructureAwareSSM"] * START + ["SpatialOffsetSSM"] * NB
+    assert all(b.mixer.in_context_positions == tuple(r * GRID + c for r, c in CELLS)
+               and not b.mixer.token_conv for b in lc.blocks)
+    with torch.no_grad():
+        assert maxdiff(base(x, t, y), lc(x, t, y)) == 0
+        perturb(base, 0.1)
+        missing, unexpected = lc.load_state_dict(base.state_dict(), strict=False)
+        assert not unexpected and set(missing) == {f"offset_proj.{k}.weight" for k in range(NB)}
+        out = lc(x, t, y)
+        assert out.abs().sum() > 0 and maxdiff(base(x, t, y), out) == 0, (gate, ic_start)
+        perturb(lc.offset_proj, 0.1)                              # the offset does act
+        assert maxdiff(out, lc(x, t, y)) > 0
+print("K  linear_class + 3 class tokens at zero-init == JiTSpatialMamba with the same tokens: "
+      "same RNG, its keys in order + offset_proj.*, max|diff| == 0 at init and with the shared "
+      "weights perturbed (gate off / on; tokens joining before, at and after global_start)")
+
+# ═══ L. mixer with tokens == a naive float64 transcription ══════════════════
+
+
+def naive_offset_mixer(mx, x, Hh, Ww, s):
+    """Explicit recurrence over the scan sequence (token e just before cell
+    pos[e]); s joins a GRID state only where SASF reads it (replicate clamp);
+    a token's output is C h + D u of its own state."""
+    pos, di, R = mx.in_context_positions, mx.d_inner, mx.dt_rank
+    Bb, n_tok, n_cells = x.shape[0], len(pos), Hh * Ww
+    xz = x @ mx.in_proj.weight.T
+    ua, z = (xz[..., :di], xz[..., di:]) if mx.gate else (xz, None)
+    ug = F.silu(mx.conv2d(ua[:, n_tok:].reshape(Bb, Hh, Ww, di).permute(0, 3, 1, 2)))
+    ug = ug.reshape(Bb, di, n_cells)
+    seq = []
+    for g in range(n_cells):
+        seq += [("e", e) for e in range(n_tok) if pos[e] == g] + [("g", g)]
+    assert len(seq) == n_tok + n_cells
+    A = -torch.exp(mx.A_logs)[:, 0]
+    state, st = x.new_zeros(Bb, di), {}
+    for kind, i in seq:
+        u = ua[:, i] if kind == "e" else ug[:, :, i]                        # token: raw in_proj
+        v = u @ mx.x_proj_weight.T
+        delta = F.softplus(v[:, :R] @ mx.dt_projs_weight.T + mx.dt_projs_bias)
+        state = torch.exp(delta * A) * state + delta * v[:, R:R + 1] * u
+        st[kind, i] = (state, v[:, R + 1:R + 2], u)
+    rows = [h * C + mx.Ds * u for h, C, u in (st["e", e] for e in range(n_tok))]
+    sf = mx.state_fusion
+    for i in range(Hh):
+        for j in range(Ww):
+            h = 0
+            for al, k, d in zip(sf.alpha, sf.kernels, sf.dilations):
+                for a in (-1, 0, 1):
+                    for b in (-1, 0, 1):
+                        r, c = min(max(i + a * d, 0), Hh - 1), min(max(j + b * d, 0), Ww - 1)
+                        h = h + al * k[:, 0, a + 1, b + 1] * (st["g", r * Ww + c][0] + s)
+            _, C, u = st["g", i * Ww + j]
+            rows.append(h * C + mx.Ds * u)
+    y = mx.out_norm(torch.stack(rows, dim=1))
+    if z is not None:
+        y = y * F.silu(z)
+    return y @ mx.out_proj.weight.T
+
+
+Hr, Wr, worst, n_l = 3, 5, 0.0, 0
+for gate in (False, True):
+    for pos in ((1, 6, 11), (0, 4, 4, 14), ()):
+        torch.manual_seed(5)
+        mx = perturb(SpatialOffsetSSM(24, gate=gate, dilations=DIL, in_context_positions=pos),
+                     0.2).double()
+        xm = torch.randn(2, len(pos) + Hr * Wr, 24, dtype=torch.float64)
+        s = torch.randn(2, mx.d_inner, dtype=torch.float64)
+        with torch.no_grad():
+            worst = max(worst, maxdiff(mx(xm, Hr, Wr, s), naive_offset_mixer(mx, xm, Hr, Wr, s)))
+        n_l += 1
+        # s = 0 is StructureAwareSSM with the same tokens, in fp32 and under bf16
+        mx = mx.float()
+        sa = StructureAwareSSM(24, gate=gate, dilations=DIL, in_context_positions=pos)
+        sa.load_state_dict(mx.state_dict(), strict=True)
+        xm, s0 = xm.float(), torch.zeros(2, mx.d_inner)
+        for amp in (False, True):
+            with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                a, b = sa(xm, Hr, Wr), mx(xm, Hr, Wr, s0)
+            assert a.dtype == b.dtype and maxdiff(a, b) == 0, (gate, pos, amp)
+assert worst <= 1e-11, worst
+print(f"L  SpatialOffsetSSM with tokens == naive float64 transcription on a {Hr}x{Wr} grid, "
+      f"{n_l} cases (max|diff| {worst:.1e}); s = 0 == StructureAwareSSM with the same tokens "
+      "(== 0, fp32 and bf16 autocast)")
+
+# ═══ M. the offset reaches the grid rows only ═══════════════════════════════
+torch.manual_seed(6)
+mx = perturb(SpatialOffsetSSM(24, gate=True, dilations=DIL, in_context_positions=(1, 6, 11)), 0.2)
+xm = torch.randn(2, 3 + Hr * Wr, 24)
+s = torch.randn(2, mx.d_inner)
+with torch.no_grad():
+    d = (mx(xm, Hr, Wr, s) - mx(xm, Hr, Wr, s + torch.randn_like(s))).abs().amax(dim=-1)
+    assert d[:, :3].max().item() == 0 and d[:, 3:].min().item() > 0
+    tt = mx.terms(xm, Hr, Wr, s)
+    assert {k: tt[k].shape[-1] for k in ("u_g", "dt", "B_x", "C_x", "states", "h", "y_g")} == \
+        dict.fromkeys(("u_g", "dt", "B_x", "C_x", "states", "h", "y_g"), Hr * Wr)
+    assert all(tt[k].shape[-1] == 3 for k in ("u_e", "C_e", "states_e", "y_e"))
+    assert maxdiff(tt["u_e"], mx.in_proj(xm)[:, :3, :mx.d_inner].transpose(1, 2)) == 0
+    for bad_P in (1, 4):
+        try:
+            mx(xm[:, :bad_P + Hr * Wr] if bad_P < 3 else torch.cat([xm[:, :1], xm], 1), Hr, Wr, s)
+        except AssertionError:
+            continue
+        raise AssertionError(f"{bad_P} tokens accepted by a 3-token mixer")
+print("M  another s: the mixer's token rows identical (== 0), every grid row moves; terms() "
+      "splits grid / token rows, u_e is the raw in_proj output; a wrong token count raises")
+
+# ═══ N. freeze, diagnostic, gradients with tokens ═══════════════════════════
+KT = dict(TOK, in_context_start=START)
+lt = perturb_zero_init(perturb(offset_model(**KT), 0.05)).double()
+try:
+    lt.set_global_freeze("time", P_mean=PM, P_std=PS, n_nodes=NODES)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("time freeze accepted with tokens")
+x, _, _ = inputs(torch.float64, B=4)
+per_y = direct_offsets(lt, torch.arange(NC))                             # (NC, NB, d)
+want = per_y.mean(0).expand(4, -1, -1)                                   # s_l has no t
+rows = {}
+first = lt.blocks[START].mixer
+hook = first.register_forward_hook(lambda m, a, out: rows.__setitem__("y", out))
+worst = 0.0
+with torch.no_grad():
+    plain = lt(x, t4, y4)
+    plain_rows = rows["y"]
+    assert plain_rows.shape[1] == P + HW
+    for mode in ("all", "class"):
+        lt.set_global_freeze(mode, P_mean=PM, P_std=PS, n_nodes=NODES)
+        src = lt._frozen_sources(lt.t_embedder(t4) + lt.y_embedder(y4), t4, y4)
+        worst = max(worst, maxdiff(src, want))
+        out = lt(x, t4, y4)
+        assert maxdiff(rows["y"][:, :P], plain_rows[:, :P]) == 0          # tokens: not frozen
+        assert maxdiff(rows["y"][:, P:], plain_rows[:, P:]) > 0
+        lt.set_global_freeze(None)
+        assert maxdiff(out, plain) > 0
+        worst = max(worst, maxdiff(out, lt._forward_global(x, t4, y4, want)))
+    assert maxdiff(lt.capture_sources(t4, y4), direct_offsets(lt, y4)) == 0
+    assert torch.equal(lt(x, t4, y4), plain)
+hook.remove()
+assert worst <= 1e-12, worst
+
+lt = perturb_zero_init(perturb(offset_model(**KT), 0.05)).eval()
+res = msg.measure(lt, images, t_steps=3, batch_size=4)
+assert res["blocks"].tolist() == list(range(START, KW["depth"]))
+assert res["time_frac"].max() <= 1e-12
+for m in ("r_xe", "s_norm"):
+    assert torch.isfinite(torch.from_numpy(res[m])).all(), m
+for m in ("g_over_s", "tok_read", "b_over_s"):
+    assert torch.isnan(torch.from_numpy(res[m])).all(), m
+mx = lt.blocks[START].mixer                                   # r_xe of one block, grid rows only
+xm, s = torch.randn(2, P + HW, KW["hidden_size"]), torch.randn(2, mx.d_inner)
+with torch.no_grad():
+    got = msg.block_metrics(mx, xm, GRID, GRID, s=s)[0]["r_xe"]
+    u = torch.cat([mx.in_proj(xm)[:, :P].transpose(1, 2), mx.act(mx.conv2d(
+        mx.in_proj(xm)[:, P:].transpose(1, 2).reshape(2, -1, GRID, GRID))).flatten(2)], -1)
+    C = torch.einsum("bdl,d->bl", u, mx.x_proj_weight[-1])[:, None, P:]
+    st = mx.terms(xm, GRID, GRID, s)["states"]
+    num = (mx.state_fusion(s[..., None, None].expand(2, mx.d_inner, GRID, GRID)).flatten(2) * C)
+    den = (mx.state_fusion(st.reshape(2, -1, GRID, GRID)).flatten(2) * C)
+    assert torch.allclose(got.float(), num.flatten(1).norm(dim=1) / den.flatten(1).norm(dim=1),
+                          rtol=1e-4)
+
+for perturbed in (False, True):
+    lt = offset_model(**KT)
+    if perturbed:
+        perturb_zero_init(lt)
+    lt(*inputs()).square().mean().backward()
+    for name, p in lt.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and (not perturbed or p.grad.abs().sum() > 0), name
+print(f"N  with tokens: time freeze refused; all / class forwards == the naive mean offset "
+      f"({worst:.1e}), the first offset block's token rows untouched by the freeze (== 0); "
+      "diagnostic finite, time_frac ~ 0, r_xe == a direct grid-only computation; no dead "
+      "parameters (slots included)")
+
+# ═══ O. the Tiny-IN config, guards, signatures ══════════════════════════════
+bad = [dict(in_context_len=-1), dict(in_context_len=True), dict(in_context_content="time_class"),
+       dict(in_context_start=KW["depth"]), dict(in_context_positions=[[0, 1]]),
+       dict(in_context_positions=[[0, 1], [2, 1], [GRID, 0]]), dict(aux_tokens="swap"),
+       dict(dwconv_can=True), dict(feature_rope="1d"), dict(ssm_norm="dt"),
+       dict(register_lpu="skip"), dict(global_len=3)]
+for kw in bad:
+    try:
+        offset_args = dict(KW, global_len=0, global_start=START, global_readback=False,
+                           global_source="linear_class", **KT)
+        JiTSpatialGlobal(**dict(offset_args, **kw))
+    except (AssertionError, ValueError):
+        continue
+    raise AssertionError(f"guard missing for {kw} (offset source with tokens)")
+bad_tok = [dict(in_context_len=3), dict(in_context_start=1), dict(in_context_positions=CELLS),
+           dict(in_context_content="time_class"), dict(TOK, in_context_start=START)]
+for kw in bad_tok:
+    for M in (0, 3):
+        try:
+            tokens_model("writeonly", M, **kw)
+        except (AssertionError, ValueError):
+            continue
+        raise AssertionError(f"the token source (global_len {M}) accepted {kw}")
+print(f"O  guards: {len(bad)} bad settings raise with an offset source + tokens; the global token "
+      f"source still refuses every in_context_* key")
+
+if yaml is not None:
+    NAME = "offset-class-incontext-class3"
+    cfg_t, cfg_c, cfg_3 = load_cfg(NAME), load_cfg("offset-class"), load_cfg("incontext-class3")
+    expect = load_cfg("offset-class")
+    keys = ("in_context_len", "in_context_start", "in_context_content", "in_context_positions")
+    expect["model"].update({k: cfg_3["model"][k] for k in keys})
+    expect["experiment"]["name"] = f"jit-s2-spatial-tinyin-nogate-{NAME}"
+    expect["checkpoint"]["output_dir"] = f"experiments/tiny_imagenet/jit-s2-spatial-nogate-{NAME}"
+    assert cfg_t == expect and "time_embed" not in cfg_t["model"]
+    assert [cfg_t["model"][k] for k in keys] == [3, 4, "class", [[0, 3], [3, 3], [7, 3]]]
+    built = []
+    for bm, cfg in ((bm_train, cfg_t), (bm_eval, cfg_t), (bm_eval, cfg_3)):
+        torch.manual_seed(42)
+        built.append((bm(cfg), torch.get_rng_state()))
+    (mt, r_t), (me, r_e), (m3, r_3) = built
+    assert torch.equal(r_t, r_e) and torch.equal(r_t, r_3)
+    sd_t, sd_e, sd_3 = mt.state_dict(), me.state_dict(), m3.state_dict()
+    assert list(sd_t) == list(sd_e) == list(sd_3) + [f"offset_proj.{k}.weight" for k in range(8)]
+    assert all(torch.equal(sd_t[k], sd_e[k]) for k in sd_t)
+    assert all(torch.equal(sd_t[k], sd_3[k]) for k in sd_3)               # at init == class3
+    assert n_params(mt) == 30_865_764 + 3 * 384 == 30_866_916, n_params(mt)
+    assert mt.in_context_start == me.in_context_start == 4
+    perturb_zero_init(mt)
+    me.load_state_dict(mt.state_dict(), strict=True)
+    shared = {k: v for k, v in mt.state_dict().items() if not k.startswith("offset_proj.")}
+    m3.load_state_dict(shared, strict=True)
+    lens = []
+    hooks = [b.mixer.register_forward_pre_hook(lambda m, a: lens.append(a[0].shape[1]))
+             for b in mt.blocks]
+    with torch.no_grad():
+        out = mt(x64, t64, y64)
+        assert lens == [64] * 4 + [67] * 8, lens
+        assert maxdiff(out, me(x64, t64, y64)) == 0
+        assert maxdiff(out, m3(x64, t64, y64)) > 0
+        for g in mt.offset_proj:
+            g.weight.zero_()
+        out = mt(x64, t64, y64)
+        assert out.abs().sum() > 0 and maxdiff(out, m3(x64, t64, y64)) == 0
+    for h in hooks:
+        h.remove()
+    sig_t, sig_c, sig_3 = (model_signature(c) for c in (cfg_t, cfg_c, cfg_3))
+    assert {k for k in sig_t if sig_t[k] != sig_c[k]} == \
+        {"in_context_len", "in_context_start", "in_context_positions"}
+    assert check_model_signature({"model_signature": sig_t}, cfg_t) is True
+    old_c = {k: v for k, v in sig_c.items() if k != "in_context_start"}     # saved before the key
+    assert check_model_signature({"model_signature": old_c}, cfg_c) is True
+    for saved, cfg in ((sig_c, cfg_t), (old_c, cfg_t), (sig_3, cfg_t), (sig_t, cfg_c), (sig_t, cfg_3)):
+        try:
+            check_model_signature({"model_signature": saved}, cfg)
+        except ValueError:
+            continue
+        raise AssertionError("a signature of another run was accepted")
+    print("O  jit-s2-spatial-nogate-offset-class-incontext-class3.yaml: offset-class + class3's four "
+          "in_context keys only; train == eval build_model, 30,866,916 params; rows 64 x4, 67 x8; "
+          "with offset_proj zero == class3 (same init, RNG and output); offset-class / class3 "
+          "signatures refused both ways, an old offset-class signature still matches its config")
 
 print("\nALL CHECKS PASSED")

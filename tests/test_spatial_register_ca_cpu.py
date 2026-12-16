@@ -738,6 +738,7 @@ except ImportError:                                         # pragma: no cover
 
 CONFIGS = {
     "read_scan_write": ("jit-s2-spatial-nogate-ca-read-scan-write-m8.yaml", 35_618_148, (8, 7)),
+    "read_scan_write_w128": ("jit-s2-spatial-nogate-ca-read-scan-write-m8-w128.yaml", 32_662_308, (8, 7)),
     "read_scan": ("jit-s2-spatial-nogate-ca-read-scan-m8.yaml", 32_851_300, (8, 0)),
     "write_scan": ("jit-s2-spatial-nogate-ca-write-scan-m8.yaml", 32_851_300, (0, 8)),
     "skip": ("jit-s2-spatial-nogate-incontext-m8-lpuskip.yaml", 29_689_188, (0, 0)),
@@ -747,7 +748,9 @@ if yaml is not None:
     bm_train, fn_train = load_build_model("scripts/run_experiment.py")
     bm_eval, fn_eval = load_build_model("scripts/evaluate.py")
     sigs = {}
-    for mode, (fname, want_params, (want_r, want_w)) in CONFIGS.items():
+    for key, (fname, want_params, (want_r, want_w)) in CONFIGS.items():
+        mode = key.removesuffix("_w128")
+        width = 128 if key.endswith("_w128") else 256
         cfg = yaml.safe_load(open(os.path.join(REPO_ROOT, "configs/tiny_imagenet", fname),
                                   encoding="utf-8"))
         m = cfg["model"]
@@ -760,7 +763,7 @@ if yaml is not None:
         assert m.get("register_lpu", "legacy") == ("legacy" if mode == "legacy" else "skip")
         assert m.get("register_ca_mode", "none") == (mode if mode in CA_MODES else "none")
         if mode in CA_MODES:
-            assert m["register_ca_width"] == 256 and m["register_ca_heads"] == 4
+            assert m["register_ca_width"] == width and m["register_ca_heads"] == 4
         t_ = cfg["training"]
         assert (t_["epochs"], t_["batch_size"], t_["blr"], t_["ema_decay1"], t_["ema_decay2"]) \
             == (100, 128, 5e-5, 0.9999, 0.9996)
@@ -777,9 +780,9 @@ if yaml is not None:
         n_w = sum(hasattr(blk, "ca_write") for blk in a.blocks)
         assert (n_r, n_w) == (want_r, want_w), (fname, n_r, n_w)
         for _, cm in ca_modules(a):
-            assert cm.head_dim == 64 and cm.width == 256 and cm.heads == 4
+            assert cm.head_dim == width // 4 and cm.width == width and cm.heads == 4
         assert a.register_ca_mode == (mode if mode in CA_MODES else "none")
-        sigs[mode] = model_signature(cfg)
+        sigs[key] = model_signature(cfg)
         assert cfg["checkpoint"]["output_dir"].endswith(cfg["experiment"]["name"])
         del a, b
     names = list(sigs)
@@ -810,8 +813,9 @@ if yaml is not None:
             assert "register_ca_mode" in got and "register_lpu" in got, arch
             for k, v in got.items():
                 assert _canonical(v) == _canonical(params[k].default), (arch, k, v, params[k].default)
-    print("I  5 Tiny-IN configs: train == eval build_model, params A 35,618,148 / B, C "
-          "32,851,300 / controls 29,689,188, CA modules (8,7)/(8,0)/(0,8), head_dim 64, "
+    print("I  6 Tiny-IN configs: train == eval build_model, params A 35,618,148 / A w128 "
+          "32,662,308 / B, C 32,851,300 / controls 29,689,188, CA modules (8,7)/(8,7)/(8,0)/(0,8), "
+          "head_dim 64 (w128: 32), "
           "recipe kept; signatures pairwise distinct; build_model defaults == class defaults")
 
 

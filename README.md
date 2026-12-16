@@ -328,6 +328,8 @@ python scripts/run_experiment.py \
 
 Each run has a ready Kaggle notebook in `notebooks/tiny_imagenet/` with the same layout: environment → clone → verify (CPU tests + GPU check, first session only) → download → settings (written into the cloned config so training and evaluation build the same model) → train with checkpoint resume across 12-hour sessions → evaluate.
 
+Register cross-attention on Spatial-Mamba (read → scan → write, 8 registers) has a width-128 run, `jit-s2-spatial-nogate-ca-read-scan-write-m8-w128.yaml`, whose width is D/3 like the ImageNet B/16 CA-32 run: 32,662,308 params, +10 % over the no-CA control.
+
 ### CIFAR-10 (single GPU, ~4h per 100 epochs on T4)
 
 ```bash

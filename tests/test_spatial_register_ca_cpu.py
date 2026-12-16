@@ -740,7 +740,9 @@ CONFIGS = {
     "read_scan_write": ("jit-s2-spatial-nogate-ca-read-scan-write-m8.yaml", 35_618_148, (8, 7)),
     "read_scan_write_w128": ("jit-s2-spatial-nogate-ca-read-scan-write-m8-w128.yaml", 32_662_308, (8, 7)),
     "read_scan": ("jit-s2-spatial-nogate-ca-read-scan-m8.yaml", 32_851_300, (8, 0)),
+    "read_scan_w128": ("jit-s2-spatial-nogate-ca-read-scan-m8-w128.yaml", 31_274_852, (8, 0)),
     "write_scan": ("jit-s2-spatial-nogate-ca-write-scan-m8.yaml", 32_851_300, (0, 8)),
+    "write_scan_w128": ("jit-s2-spatial-nogate-ca-write-scan-m8-w128.yaml", 31_274_852, (0, 8)),
     "skip": ("jit-s2-spatial-nogate-incontext-m8-lpuskip.yaml", 29_689_188, (0, 0)),
     "legacy": ("jit-s2-spatial-nogate-incontext-m8-lpulegacy.yaml", 29_689_188, (0, 0)),
 }
@@ -813,9 +815,9 @@ if yaml is not None:
             assert "register_ca_mode" in got and "register_lpu" in got, arch
             for k, v in got.items():
                 assert _canonical(v) == _canonical(params[k].default), (arch, k, v, params[k].default)
-    print("I  6 Tiny-IN configs: train == eval build_model, params A 35,618,148 / A w128 "
-          "32,662,308 / B, C 32,851,300 / controls 29,689,188, CA modules (8,7)/(8,7)/(8,0)/(0,8), "
-          "head_dim 64 (w128: 32), "
+    print("I  8 Tiny-IN configs: train == eval build_model, params A 35,618,148 / A w128 "
+          "32,662,308 / B, C 32,851,300 / B, C w128 31,274,852 / controls 29,689,188, "
+          "CA modules A (8,7) / B (8,0) / C (0,8) at both widths, head_dim 64 (w128: 32), "
           "recipe kept; signatures pairwise distinct; build_model defaults == class defaults")
 
 

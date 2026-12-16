@@ -449,7 +449,9 @@ Rules shared by every mode on the register path:
 | `jit-s2-spatial-nogate-ca-read-scan-write-m8` (A) | 35,618,148 | 64 / 64 | 8 read + 7 write |
 | `jit-s2-spatial-nogate-ca-read-scan-write-m8-w128` (A, width 128 = D/3 as B/16 CA-32, head_dim 32; 198,208 params, 7,208,960 MACs per CA) | 32,662,308 | 64 / 64 | 8 read + 7 write |
 | `jit-s2-spatial-nogate-ca-read-scan-m8` (B) | 32,851,300 | 64 / 72 | 8 read |
+| `jit-s2-spatial-nogate-ca-read-scan-m8-w128` (B, width 128 = D/3 as B/16 CA-32, head_dim 32; 198,208 params, 7,208,960 MACs per CA) | 31,274,852 | 64 / 72 | 8 read |
 | `jit-s2-spatial-nogate-ca-write-scan-m8` (C) | 32,851,300 | 64 / 72 | 8 write |
+| `jit-s2-spatial-nogate-ca-write-scan-m8-w128` (C, width 128 = D/3 as B/16 CA-32, head_dim 32; 198,208 params, 7,208,960 MACs per CA) | 31,274,852 | 64 / 72 | 8 write |
 
 One CA module has 395,264 params. Per call and image it costs
 `2(N+M)·D·A + 2·N·M·A` = 14,155,776 + 262,144 = 14,417,920 MACs; norms and

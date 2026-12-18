@@ -640,6 +640,54 @@ Test D prints the same numbers at init. Its CLI loads a checkpoint the way `eval
 
 `scripts/check_fno_time_cuda.py [--config <fno config>]` is the GPU check: cuFFT under bf16 against the CPU, batch 128 fwd + bwd, it/s and memory against `jit-s2-spatial-nogate`. fvcore does not count `rfft` / `irfft`; the embedder is ~308K MACs per image (MLP: 246K).
 
+## Time-conditioned patch embedding (`embed_tgate`, `embed_mix_k`, `spatial_mamba` only)
+
+Two modifiers of the bottleneck patch embedder (`src/models/spatial_mamba.py::TimeCondPatchEmbed`), each tested at `bottleneck_dim: 32` against `jit-s2-spatial-nogate-bneck32` (FID-10K 90.47).
+
+Notation: z is the flattened noisy patch (C·p·p = 192, in proj1's (C, p, p) order); B0 = `proj1` (192 → b, no bias); U = `proj2` (b → D); t is the model's `t_emb`, from whichever `time_embed` the config uses. y and c are **not** fed. Without the flags, e = U(B0 z).
+
+| `model:` key | values | maths | new parameters |
+|---|---|---|---|
+| `embed_tgate` | `false` (default) \| `true` | `h = g(t) ⊙ B0 z`, `g(t) = 1 + W_g SiLU(t)` | `x_embedder.t_gate` Linear(D → b), weight and bias zero |
+| `embed_mix_k` | `0` (default, off) \| K | `a = (B0 z)²`; `alpha = softmax(s(t)·W_r a + b(t))` over K; `s(t) = 1 + w_s SiLU(t)`; `b(t) = W_b SiLU(t)`; `h = B0 z + Σ_k alpha_k ΔB_k z` | `mix_scale` (w_s, D → 1) and `mix_bias` (W_b, D → K), zero; `mix_router` (W_r, b → K): weight ~ N(0, 0.01), bias 0; `mix_delta` (ΔB, (K, b, C·p·p), no bias), zero |
+
+In both cases e = U h, with the shared `proj2`.
+- **Mix details.** The router's input is per patch, and `a` is not detached. There is no expert-identity term and no auxiliary or load-balancing loss.
+- **A modifier, not an arm** (not in `n_arms`). The two flags are mutually exclusive (asserted). `embed_tgate` must be a bool, and `embed_mix_k` an int ≥ 0.
+- **Forward.** It runs in the model's dtype under autocast. `JiTSpatialMamba.forward` passes the `t_emb` it has already computed. The flags-off call is the old `self.x_embedder(x)`.
+
+**Init and RNG.**
+- The new embedder is built **after** `initialize_weights` (and after Derf and the FNO swap), under `fork_rng`. It adopts the existing `proj1` / `proj2` and replaces `x_embedder` in the same `_modules` slot.
+- W_r's draw comes from a private `torch.Generator` seeded with `EMBED_MIX_ROUTER_SEED = 0`.
+- So the global RNG, every shared weight and the shared keys' order equal the flags-off model's at the same seed. The new keys sit inside the `x_embedder.*` block; `mix_delta`, a raw Parameter, comes before `proj1`.
+- At init g = 1 and ΔB = 0, so the model **is** the flags-off model exactly.
+  - At init W_r, w_s and W_b get a zero gradient (ΔB = 0), but they do get a `.grad`, so DDP is fine.
+
+| Tiny-IN config under `configs/tiny_imagenet/` | params | notebook (RUN) |
+|---|---|---|
+| `jit-s2-spatial-nogate-bneck32-tgate` (`embed_tgate: true`) | 29,643,140 (+12,320 = 384·32 + 32) | `…-tinyin-nogate-bneck32-tgate.ipynb` (`spatial-nogate-bneck32-tgate-s{SEED}-b{BATCH_SIZE}`) |
+| `jit-s2-spatial-nogate-bneck32-mix4` (`embed_mix_k: 4`) | 29,657,453 (+26,633 = 385 + 1,540 + 132 + 4·32·192) | `…-tinyin-nogate-bneck32-mix4.ipynb` (`spatial-nogate-bneck32-mix4-s{SEED}-b{BATCH_SIZE}`) |
+
+Both are the bneck32 config plus the one key (and the name).
+- **Notebooks.** They are copies of the bneck32 notebook, with only `CONFIG` and `RUN` changed. Both keys are in `model_signature`, so the identity-checked resume refuses bneck32 checkpoints and the other variant's.
+- **Not ported.** `spatial_global` does not take the keys, and `src/internals_spatial.py::forward_variant` still calls `x_embedder(x)` (it fails loudly on these models). `vmamba` and the other models are not ported either.
+
+`tests/test_spatial_embed_cond_cpu.py` proves:
+- **A:** both flags off are bit-identical to commit `69a2014` (pinned; `EMBED_COND_REFERENCE=<rev>` overrides): same keys, init and RNG, strict loading both ways, and max|diff| == 0 with every weight perturbed (gate off / on, class tokens);
+- **B:** each flag at init:
+  - the same RNG and every shared tensor, in order;
+  - the zero / private-generator inits;
+  - max|diff| == 0 against the flags-off model with the shared weights perturbed;
+  - the embedder equals the plain one under bf16 autocast;
+- **C:** the embedder, with every new parameter randomised, equals a naive per-patch float64 transcription (tgate; mix K = 4 and 1). The model passes exactly `t_embedder(t)` (sinusoidal and fno), and y does not reach the embedder;
+- **D:**
+  - the param counts, both by formula and at Tiny-IN;
+  - both `build_model`s on both configs;
+  - every bneck32 tensor is equal at seed 42;
+  - each YAML is bneck32 plus the name and the one key;
+  - every new parameter has a finite `.grad`;
+- **E:** the signatures (tgate / mix4 / bneck32 refuse each other; a legacy bneck32 signature matches bneck32 only) and the guards.
+
 ## JiT-S2-VMamba + SASF (`model: vmamba_sasf`)
 
 `src/models/vmamba_sasf.py` is a **separate model** built from `vmamba.py`
@@ -1016,7 +1064,8 @@ builds another architecture is refused instead of loading on matching shapes. A
 key missing from a saved signature (a constructor argument added later) matches
 when the config leaves it at the class default. `time_embed` is wired in both
 `build_model`s for `spatial_mamba` and `spatial_global`; `scripts/fno_time_norms.py`
-builds through `evaluate.py::build_model`.
+builds through `evaluate.py::build_model`. `embed_tgate` / `embed_mix_k` are wired
+in both `build_model`s for `spatial_mamba` only.
 `scripts/profile_model.py` passes only `feature_rope`, `a_tie`, `bc_rope` and `scan_paths` through for vmamba (not `aux_tokens`) and no conditioning flags
 at all, and does not build `spatial_mamba` or `spatial_global`; complexity numbers come from `evaluate.py::build_model` via
 `notebooks/tiny_imagenet/jit-s2-vmamba-tinyin-complexity.ipynb`.

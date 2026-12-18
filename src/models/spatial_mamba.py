@@ -491,6 +491,79 @@ class StructureAwareSSM(nn.Module):
 
 # ── JiT block with the Structure-aware SSM mixer ─────────────────────────────
 
+# ── Time-conditioned patch embedding (embed_tgate / embed_mix_k) ─────────────
+#
+# z = a flattened noisy patch (C*p*p, proj1's (C, p, p) order), B0 = proj1
+# (C*p*p -> b, no bias), U = proj2 (b -> D), t = the model's t_emb. Today
+# e = U(B0 z). y / c are never fed.
+#   tgate: h = g(t) * (B0 z), g(t) = 1 + W_g SiLU(t)          (W_g zero-init)
+#   mix K: a = (B0 z)^2, alpha = softmax(s(t) * W_r a + b(t)) over K,
+#          s(t) = 1 + w_s SiLU(t), b(t) = W_b SiLU(t)          (w_s, W_b zero-init)
+#          h = B0 z + sum_k alpha_k (dB_k z)                   (dB_k zero-init)
+#   e = U h (shared U), so both start as the plain embedder exactly.
+# W_r's N(0, 0.01) draw comes from a private generator with this fixed seed, so
+# the global RNG stream is the flags-off model's.
+
+EMBED_MIX_ROUTER_SEED = 0
+
+
+class TimeCondPatchEmbed(nn.Module):
+    """BottleneckPatchEmbed whose bottleneck is conditioned on t_emb.
+
+    Built from an existing BottleneckPatchEmbed: it adopts the same proj1 /
+    proj2 modules (names and weights unchanged), then registers the new
+    parameters after them. Exactly one of tgate / mix_k > 0. Runs in the
+    model's dtype / autocast; the (B, b, h, w) layout is kept so that, at
+    init, proj2 sees exactly proj1's output.
+    """
+    def __init__(self, base, t_dim, tgate=False, mix_k=0):
+        super().__init__()
+        assert bool(tgate) != (mix_k > 0), "exactly one of tgate / mix_k > 0"
+        self.img_size, self.patch_size = base.img_size, base.patch_size
+        self.num_patches = base.num_patches
+        self.proj1, self.proj2 = base.proj1, base.proj2
+        b = base.proj1.out_channels
+        self.tgate, self.mix_k = bool(tgate), int(mix_k)
+        if self.tgate:
+            self.t_gate = nn.Linear(t_dim, b)
+            nn.init.zeros_(self.t_gate.weight)
+            nn.init.zeros_(self.t_gate.bias)
+        else:
+            K = self.mix_k
+            z_dim = base.proj1.weight[0].numel()                 # C * p * p
+            self.mix_scale = nn.Linear(t_dim, 1)
+            self.mix_bias = nn.Linear(t_dim, K)
+            self.mix_router = nn.Linear(b, K)
+            self.mix_delta = nn.Parameter(torch.zeros(K, b, z_dim))
+            for lin in (self.mix_scale, self.mix_bias):
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+            gen = torch.Generator().manual_seed(EMBED_MIX_ROUTER_SEED)
+            with torch.no_grad():
+                self.mix_router.weight.copy_(
+                    torch.empty(K, b).normal_(0.0, 0.01, generator=gen))
+            nn.init.zeros_(self.mix_router.bias)
+
+    def forward(self, x, t_emb):
+        u = self.proj1(x)                                        # B0 z: (B, b, h, w)
+        st = F.silu(t_emb)
+        if self.tgate:
+            u = u * (1 + self.t_gate(st))[:, :, None, None]
+        else:
+            K, b = self.mix_k, u.shape[1]
+            a = u.square().permute(0, 2, 3, 1)                   # (B, h, w, b)
+            s = 1 + self.mix_scale(st)                           # (B, 1)
+            logits = (s[:, None, None, :] * self.mix_router(a)
+                      + self.mix_bias(st)[:, None, None, :])     # (B, h, w, K)
+            alpha = logits.softmax(dim=-1)
+            w = self.mix_delta.view(K * b, *self.proj1.weight.shape[1:])
+            d = F.conv2d(x, w, stride=self.proj1.stride)         # dB_k z: (B, K*b, h, w)
+            d = d.view(d.shape[0], K, b, *d.shape[2:])
+            u = u + torch.einsum("bhwk,bkchw->bchw", alpha, d)
+        x = self.proj2(u)
+        return x.flatten(2).transpose(1, 2)                      # (B, N, D)
+
+
 class JiTSpatialBlock(nn.Module):
     """JiTBlock (adaLN-Zero, RMSNorm, FFN) with the Structure-aware SSM mixer.
 
@@ -739,6 +812,16 @@ class JiTSpatialMamba(nn.Module):
     "mpdit" keeps MPDiT's init verbatim; "matched" then rescales fc1.weight once
     so the mean ||t_emb|| over t in [0, 1] equals the sinusoidal embedder's at
     the same seed (no random numbers drawn).
+
+    Time-conditioned patch embedding (embed_tgate / embed_mix_k, mutually
+    exclusive; TimeCondPatchEmbed): the bottleneck B0 z of each patch is
+    conditioned on t_emb (never y / c). embed_tgate: h = (1 + W_g SiLU(t)) *
+    B0 z. embed_mix_k = K: h = B0 z + sum_k alpha_k dB_k z, alpha = softmax(
+    (1 + w_s SiLU(t)) W_r (B0 z)^2 + W_b SiLU(t)). e = U h with the shared
+    proj2. Every new weight but W_r is zero-init, so the model starts as the
+    plain embedder exactly; the new embedder is swapped in under fork_rng after
+    the init (W_r from a private generator), so every shared weight and the RNG
+    state after construction equal the flags-off model's at the same seed.
     """
     def __init__(
         self,
@@ -816,8 +899,21 @@ class JiTSpatialMamba(nn.Module):
         #   FNO init (time_embed fno only): "mpdit" -> MPDiT's, verbatim |
         #   "matched" -> then fc1 rescaled to the sinusoidal mean ||t_emb||
         fno_init: str = "mpdit",
+        # Time-conditioned patch embedding (orthogonal modifiers, mutually
+        # exclusive; see TimeCondPatchEmbed): False / 0 -> the plain embedder,
+        # byte-for-byte
+        embed_tgate: bool = False,
+        embed_mix_k: int = 0,
     ):
         super().__init__()
+        assert isinstance(embed_tgate, bool), (
+            "embed_tgate must be true or false; got %r" % (embed_tgate,))
+        assert isinstance(embed_mix_k, int) and not isinstance(embed_mix_k, bool) \
+            and embed_mix_k >= 0, "embed_mix_k must be an int >= 0; got %r" % (embed_mix_k,)
+        assert not (embed_tgate and embed_mix_k > 0), (
+            "embed_tgate and embed_mix_k are mutually exclusive")
+        self.embed_tgate, self.embed_mix_k = embed_tgate, embed_mix_k
+        self._embed_cond = embed_tgate or embed_mix_k > 0
         assert time_embed in TIME_EMBEDS, (
             "Unknown time_embed=%r (use %s)" % (time_embed, " | ".join(TIME_EMBEDS)))
         assert fno_init in FNO_INITS, (
@@ -1033,6 +1129,17 @@ class JiTSpatialMamba(nn.Module):
                         fno.fc1.weight.mul_(s)
             self.t_embedder = fno.to(self.pos_embed.device)
 
+        if self._embed_cond:
+            # Built after the init, under fork_rng (constructing the Linears draws
+            # random numbers; every value is then set explicitly, W_r from a
+            # private generator), and swapped into x_embedder's _modules slot:
+            # every shared weight, the key order up to x_embedder.proj2.bias and
+            # the RNG state after construction are the flags-off model's.
+            with torch.random.fork_rng(devices=[]):
+                emb = TimeCondPatchEmbed(self.x_embedder, hidden_size,
+                                         tgate=embed_tgate, mix_k=embed_mix_k)
+            self.x_embedder = emb.to(self.pos_embed.device)
+
     def initialize_weights(self):
         # Register cross-attention Linears are initialised last (below), so the
         # xavier draws of every other Linear are the no-CA model's.
@@ -1213,7 +1320,10 @@ class JiTSpatialMamba(nn.Module):
         c = t_emb + y_emb
         can = self.can_deltas(c, t, y)  # CAN kernel deltas, once for all blocks
 
-        x = self.x_embedder(x)
+        if self._embed_cond:
+            x = self.x_embedder(x, t_emb)   # time-conditioned bottleneck (t only)
+        else:
+            x = self.x_embedder(x)
         x = x + self.pos_embed
 
         H = W = self.grid_size

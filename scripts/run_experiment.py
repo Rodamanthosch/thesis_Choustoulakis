@@ -221,6 +221,8 @@ def build_model(cfg):
             register_lpu=m.get("register_lpu", "legacy"),
             time_embed=m.get("time_embed", "sinusoidal"),
             fno_init=m.get("fno_init", "mpdit"),
+            embed_tgate=m.get("embed_tgate", False),
+            embed_mix_k=m.get("embed_mix_k", 0),
         )
     elif arch == "vmamba2":
         from src.models.vmamba2 import JiTVMamba2

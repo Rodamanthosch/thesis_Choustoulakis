@@ -688,6 +688,36 @@ Both are the bneck32 config plus the one key (and the name).
   - every new parameter has a finite `.grad`;
 - **E:** the signatures (tgate / mix4 / bneck32 refuse each other; a legacy bneck32 signature matches bneck32 only) and the guards.
 
+### Diagnostic (`scripts/measure_embed_cond.py`)
+
+`--config --checkpoint --ema 1 --data_dir --out_dir` (plus `--n_images 512`, `--seed 0`, `--batch_size`, `--device`). Inference only; nothing in `src/` changes.
+- **Loading.** The model is built and loaded exactly as `evaluate.py` does: `build_model`, `Denoiser`, `load_checkpoint`, `check_model_signature`, then `swap_ema`. Everything runs in fp32 without autocast. A model with both flags off is refused (`SystemExit`).
+- **t grid.** `linspace(0, 1, 52)[1:-1]`: 50 values, endpoints excluded. `t_emb` is the model's own `t_embedder`, so fno is respected.
+- **`embed_tgate`** (no data), with `B0 = proj1.weight.view(b, -1)` and `U = proj2.weight.view(D, b)`:
+  - `g` (b, 50) = `1 + t_gate(SiLU(t_emb))`;
+  - `rel_gain` = `g / mean_t g`;
+  - `power` = `g · ‖B0[c]‖ · ‖U[:, c]‖`;
+  - `var_g` / `var_P`: the population variance across channels, per t;
+  - `centroid`: per proj1 filter, `A = Σ_colour |DFT2|`, then `Σ_{k≠DC} A r / Σ_{k≠DC} A`, with `r` in cycles/pixel (`fftfreq`);
+  - `spearman`: rho(centroid, `P[:, t]`), with average ranks.
+- **`embed_mix_k`** (data):
+  - **Images.** N val images: `ImageFolder(data_dir/val)` with evaluate.py's `CenterCropArr` + `ToTensor`, then the training map to [-1, 1]. They are picked by `randperm` seeded `--seed`.
+  - **Noise.** At t_i, `randn` from a generator seeded `seed + 1 + i`, and `z = t x + (1 − t)·noise_scale·e`.
+    This line is written inline in `Denoiser.forward`'s order; the test proves it equals the training `z` bit for bit.
+  - **alpha** (N, H·W, K) is computed from the module's own layers (`mix_alpha`). Per t:
+    - `usage` `E[α]`;
+    - `entropy_patch` `E[H(α)]` and `entropy_usage` `H(E[α])`, in nats (`log_k` is the reference);
+    - `alpha_var`: the population variance across patches, per expert.
+  - **Static:** the `cosine` (K, K) of the flattened ΔB_k (NaN at a zero ΔB), and `norm_ratio` `‖ΔB_k‖_F / ‖B0‖_F`.
+- **Outputs.** `{out_dir}/embed_diag.json` holds meta and every array. alpha itself is not saved.
+  - PNGs, tgate: `tgate_{relgain,power}_heatmap.png` (channels sorted by centroid), `tgate_variance.png`, `tgate_spearman.png`.
+  - PNGs, mix: `mix_usage.png` (stacked), `mix_entropy.png` (with log K), `mix_cosine.png`.
+  - The script also prints a short summary.
+- **Notebooks.** Both notebooks run it right after the eval cell, on `EVAL_CKPT`, with `--out_dir {OUT_DIR}/embed_diag`.
+- **Tests** (`tests/test_spatial_embed_cond_cpu.py`):
+  - **F:** every metric function against a hand float64 computation (an explicit DFT for the centroid, average ranks with ties, a per-patch softmax; the output rebuilt from alpha equals the forward exactly), and the noising against `Denoiser.forward`;
+  - **G:** `main()` end to end on CPU (both flags, fake val PNGs, a `save_checkpoint` checkpoint), and both-off refused. G is skipped when torchvision is not installed, because `evaluate.py` imports it at the top.
+
 ## JiT-S2-VMamba + SASF (`model: vmamba_sasf`)
 
 `src/models/vmamba_sasf.py` is a **separate model** built from `vmamba.py`

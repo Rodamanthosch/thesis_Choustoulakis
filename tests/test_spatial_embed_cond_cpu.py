@@ -42,6 +42,20 @@ Checks:
       bneck32 and is refused by tgate / mix4; both flags on, a non-bool
       embed_tgate and a negative / bool embed_mix_k raise.
 
+scripts/measure_embed_cond.py (the diagnostic):
+  F.  on the small model, both flags, every new param randomised (float64):
+      g, rel_gain, P, var_g, var_P vs hand loops; the frequency centroid vs
+      an explicit DFT double sum; spearman vs a hand average-rank formula
+      (ties included); mix_alpha vs a per-patch hand softmax, and the output
+      rebuilt from it == the module's forward exactly; usage, both entropies
+      and alpha_var vs hand loops; cosines and norm ratios vs hand values;
+      noisy(x, t, e, noise_scale) == the z Denoiser.forward feeds the net
+      (sample_t fixed, same seed, noise_scale 2.0), bit for bit.
+  G.  end to end on CPU: a small-model config per flag, a checkpoint written by
+      save_checkpoint with its signature, 6 fake val PNGs; main() writes
+      embed_diag.json (expected keys / shapes, finite) and every PNG; a
+      both-off config is refused.
+
 Run from the repo root:
     PYTHONPATH=. python tests/test_spatial_embed_cond_cpu.py
 """
@@ -416,5 +430,276 @@ assert raises(embed_tgate=1) and raises(embed_tgate="true")
 assert raises(embed_mix_k=-1) and raises(embed_mix_k=True) and raises(embed_mix_k=2.0)
 print("E  signatures: tgate / mix4 / bneck32 refuse each other, a legacy bneck32 signature "
       "matches bneck32 only; guards: both flags, non-bool tgate, negative / bool / float K raise")
+
+
+
+# ═══ F. the diagnostic's metric functions vs hand float64 computations ══════
+import math                                                                 # noqa: E402
+import tempfile                                                             # noqa: E402
+import json                                                                 # noqa: E402
+from scripts import measure_embed_cond as med                               # noqa: E402
+from src.train import Denoiser                                              # noqa: E402
+
+torch.set_grad_enabled(False)          # hand loops read parameters as floats
+TT = 7                                                                      # t values
+te64 = torch.randn(TT, DH, dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+
+# tgate: gains, norms, power, variances
+m = build(embed_tgate=True).double()
+emb = m.x_embedder
+perturb(emb, 0.3, seed=21)
+res = med.tgate_metrics(emb, te64)
+Wg, bg = emb.t_gate.weight.detach(), emb.t_gate.bias.detach()
+B0 = emb.proj1.weight.detach().reshape(BD, -1)
+U = emb.proj2.weight.detach().reshape(DH, BD)
+for c in range(BD):
+    nb0 = math.sqrt(sum(float(v) ** 2 for v in B0[c]))
+    nu = math.sqrt(sum(float(v) ** 2 for v in U[:, c]))
+    gs = []
+    for i in range(TT):
+        st = te64[i] / (1 + torch.exp(-te64[i]))                          # SiLU by hand
+        gs.append(1 + float(sum(Wg[c, j] * st[j] for j in range(DH))) + float(bg[c]))
+    mg = sum(gs) / TT
+    for i in range(TT):
+        assert abs(res["g"][c, i].item() - gs[i]) < 1e-12
+        assert abs(res["rel_gain"][c, i].item() - gs[i] / mg) < 1e-12
+        assert abs(res["power"][c, i].item() - gs[i] * nb0 * nu) < 1e-12
+for i in range(TT):
+    for key, M in (("var_g", res["g"]), ("var_P", res["power"])):
+        col = [M[c, i].item() for c in range(BD)]
+        mu = sum(col) / BD
+        assert abs(res[key][i].item() - sum((v - mu) ** 2 for v in col) / BD) < 1e-12
+
+
+# centroid: explicit DFT double sum
+def hand_centroid(w):
+    Cc, p, q = w.shape
+    num = den = 0.0
+    for ky in range(p):
+        for kx in range(q):
+            if ky == 0 and kx == 0:
+                continue
+            amp = 0.0
+            for ch in range(Cc):
+                acc = 0j
+                for a in range(p):
+                    for b in range(q):
+                        acc += float(w[ch, a, b]) * complex(
+                            math.cos(-2 * math.pi * (ky * a / p + kx * b / q)),
+                            math.sin(-2 * math.pi * (ky * a / p + kx * b / q)))
+                amp += abs(acc)
+            fy = (ky if ky < p / 2 else ky - p) / p
+            fx = (kx if kx < q / 2 else kx - q) / q
+            r = math.sqrt(fy * fy + fx * fx)
+            num += amp * r
+            den += amp
+    return num / den
+
+
+for c in range(BD):
+    assert abs(res["centroid"][c].item() - hand_centroid(emb.proj1.weight[c].detach())) < 1e-12, c
+
+
+# spearman: hand average ranks (1 + #less + (#equal - 1) / 2), ties included
+def hand_spearman(a, b):
+    def rk(v):
+        return [1 + sum(w < x for w in v) + (sum(w == x for w in v) - 1) / 2 for x in v]
+    ra, rb = rk(a), rk(b)
+    ma, mb = sum(ra) / len(ra), sum(rb) / len(rb)
+    cov = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    return cov / math.sqrt(sum((x - ma) ** 2 for x in ra) * sum((y - mb) ** 2 for y in rb))
+
+
+for i in range(TT):
+    a = res["centroid"].tolist()
+    b = res["power"][:, i].tolist()
+    assert abs(res["spearman"][i].item() - hand_spearman(a, b)) < 1e-12
+ta = [3.0, 1.0, 2.0, 2.0, 5.0, 1.0, 4.0]
+tb = [1.0, 2.0, 2.0, 3.0, 1.0, 0.5, 9.0]
+assert abs(med.spearman(torch.tensor(ta), torch.tensor(tb)) - hand_spearman(ta, tb)) < 1e-12
+assert math.isnan(med.spearman(torch.ones(5), torch.arange(5.0)))
+
+# mix: alpha (hand softmax + exact rebuild), stats, static
+for K in (4, 1):
+    m = build(embed_mix_k=K).double()
+    emb = m.x_embedder
+    perturb(emb, 0.3, seed=31)
+    xb = torch.randn(3, 3, KW["input_size"], KW["input_size"], dtype=torch.float64,
+                     generator=torch.Generator().manual_seed(12))
+    tb_ = te64[:3]
+    with torch.no_grad():
+        alpha = med.mix_alpha(emb, xb, tb_)                                  # (3, 16, K)
+        u = emb.proj1(xb)
+        d = F.conv2d(xb, emb.mix_delta.view(K * BD, 3, P, P), stride=P)
+        d = d.view(3, K, BD, *d.shape[2:])
+        gw = KW["input_size"] // P
+        al = alpha.reshape(3, gw, gw, K)
+        h = u + torch.einsum("bhwk,bkchw->bchw", al, d)
+        rebuilt = emb.proj2(h).flatten(2).transpose(1, 2)
+        assert torch.equal(rebuilt, emb(xb, tb_)), K
+    B0 = emb.proj1.weight.reshape(BD, -1)
+    for n in range(3):
+        st = tb_[n] / (1 + torch.exp(-tb_[n]))
+        s_ = 1 + float(emb.mix_scale.weight[0] @ st) + float(emb.mix_scale.bias[0])
+        for i in range(gw):
+            for j in range(gw):
+                zp = xb[n, :, i * P:(i + 1) * P, j * P:(j + 1) * P].reshape(-1)
+                a_ = (B0 @ zp) ** 2
+                lg = [s_ * (float(emb.mix_router.weight[k] @ a_) + float(emb.mix_router.bias[k]))
+                      + float(emb.mix_bias.weight[k] @ st) + float(emb.mix_bias.bias[k])
+                      for k in range(K)]
+                mx = max(lg)
+                ex = [math.exp(v - mx) for v in lg]
+                for k in range(K):
+                    assert abs(alpha[n, i * gw + j, k].item() - ex[k] / sum(ex)) < 1e-12
+
+    st_ = med.alpha_stats(alpha)
+    rows = alpha.reshape(-1, K).tolist()
+    M_ = len(rows)
+    use = [sum(r[k] for r in rows) / M_ for k in range(K)]
+    Hp = sum(-sum(v * math.log(v) for v in r if v > 0) for r in rows) / M_
+    Hu = -sum(v * math.log(v) for v in use if v > 0)
+    var = [sum((r[k] - use[k]) ** 2 for r in rows) / M_ for k in range(K)]
+    assert max(abs(st_["usage"][k].item() - use[k]) for k in range(K)) < 1e-12
+    assert abs(st_["entropy_patch"].item() - Hp) < 1e-12
+    assert abs(st_["entropy_usage"].item() - Hu) < 1e-12
+    assert max(abs(st_["alpha_var"][k].item() - var[k]) for k in range(K)) < 1e-12
+
+    ds = med.delta_stats(emb)
+    flat = [emb.mix_delta[k].reshape(-1).tolist() for k in range(K)]
+    nrm = [math.sqrt(sum(v * v for v in f)) for f in flat]
+    nB0 = math.sqrt(sum(v * v for v in emb.proj1.weight.reshape(-1).tolist()))
+    for a_i in range(K):
+        assert abs(ds["norm_ratio"][a_i].item() - nrm[a_i] / nB0) < 1e-12
+        for b_i in range(K):
+            cs = sum(x * y for x, y in zip(flat[a_i], flat[b_i])) / (nrm[a_i] * nrm[b_i])
+            assert abs(ds["cosine"][a_i, b_i].item() - cs) < 1e-12
+    with torch.no_grad():
+        emb.mix_delta[0].zero_()
+    ds0 = med.delta_stats(emb)
+    assert torch.isnan(ds0["cosine"][0]).all() and torch.isnan(ds0["cosine"][:, 0]).all()
+
+# noisy == Denoiser.forward's z, bit for bit
+net = build(embed_mix_k=4)
+den = Denoiser(net=net, img_size=KW["input_size"], num_classes=KW["num_classes"],
+               noise_scale=2.0).eval()
+xn = torch.randn(4, 3, KW["input_size"], KW["input_size"], generator=torch.Generator().manual_seed(5))
+t_fix = torch.tensor([0.1, 0.37, 0.5, 0.93])
+den.sample_t = lambda n, device=None: t_fix.clone()
+seen = []
+hk = net.register_forward_pre_hook(lambda mod, a: seen.append(a[0].clone()))
+torch.manual_seed(77)
+with torch.no_grad():
+    den(xn, torch.zeros(4, dtype=torch.long))
+hk.remove()
+torch.manual_seed(77)
+e_unit = torch.randn_like(xn)
+assert torch.equal(med.noisy(xn, t_fix.view(-1, 1, 1, 1), e_unit, 2.0), seen[0])
+for i in range(4):     # the script's per-t scalar form gives the same values
+    assert torch.equal(med.noisy(xn[i:i + 1], t_fix[i], e_unit[i:i + 1], 2.0), seen[0][i:i + 1])
+print("F  diagnostic metrics == hand float64 computations: g / rel_gain / P / variances, DFT "
+      "centroid, spearman (ties), alpha (hand softmax; rebuilt output == forward exactly), usage / "
+      "entropies / alpha_var, cosines (NaN at a zero dB) and norm ratios; noisy == Denoiser.forward's "
+      "z bit for bit (noise_scale 2.0)")
+torch.set_grad_enabled(True)
+
+
+# ═══ G. end to end on CPU ═══════════════════════════════════════════════════
+# scripts/evaluate.py (and so the diagnostic) imports torchvision at the top.
+try:
+    import torchvision                                                      # noqa: F401
+    HAVE_TV = True
+except ImportError:
+    HAVE_TV = False
+
+
+def check_g():
+    from PIL import Image
+    from scripts.evaluate import build_model as bm_eval_mod
+    from src.utils import save_checkpoint
+
+    TINY_MODEL = dict(input_size=16, patch_size=4, hidden_size=32, depth=2, num_classes=5,
+                      bottleneck_dim=8, sasf_dilations=[1, 2])
+    with tempfile.TemporaryDirectory() as tmp:
+        img_dir = os.path.join(tmp, "data", "val", "images")
+        os.makedirs(img_dir)
+        gimg = torch.Generator().manual_seed(3)
+        for i in range(6):
+            arr = (torch.rand(20, 20, 3, generator=gimg) * 255).to(torch.uint8).numpy()
+            Image.fromarray(arr).save(os.path.join(img_dir, f"val_{i}.png"))
+
+        def make(tag, keys):
+            cfg = copy.deepcopy(cfg_base)
+            cfg["experiment"]["name"] = f"tiny-{tag}"
+            cfg["experiment"]["data_dir"] = os.path.join(tmp, "data")
+            cfg["model"].update(TINY_MODEL)
+            cfg["model"].update(keys)
+            path = os.path.join(tmp, f"{tag}.yaml")
+            with open(path, "w") as f:
+                yaml.safe_dump(cfg, f, sort_keys=False)
+            return cfg, path
+
+        for tag, keys in (("tgate", {"embed_tgate": True}), ("mix", {"embed_mix_k": 3})):
+            cfg, path = make(tag, keys)
+            torch.manual_seed(0)
+            net = bm_eval_mod(cfg)
+            perturb(net, 0.2, seed=41)
+            d = Denoiser(net=net, img_size=16, num_classes=5)
+            d.init_ema()
+            ck = os.path.join(tmp, f"{tag}.pt")
+            save_checkpoint(ck, 3, 30, d, torch.optim.AdamW(net.parameters()), [], 0.0,
+                            model_signature=model_signature(cfg), run_config=cfg)
+            out = os.path.join(tmp, f"out_{tag}")
+            res = med.main(["--config", path, "--checkpoint", ck, "--ema", "1", "--out_dir", out,
+                            "--data_dir", os.path.join(tmp, "data"), "--n_images", "6",
+                            "--batch_size", "4", "--device", "cpu"])
+            with open(os.path.join(out, "embed_diag.json")) as f:
+                js = json.load(f)
+            meta = js["meta"]
+            assert meta["epoch"] == 3 and len(meta["t"]) == 50 and 0 < min(meta["t"]) and max(meta["t"]) < 1
+            if tag == "tgate":
+                body = js["tgate"]
+                assert meta["mode"] == "tgate" and meta["n_images"] is None
+                assert torch.tensor(body["g"]).shape == (8, 50)
+                for k in ("rel_gain", "power"):
+                    assert torch.tensor(body[k]).shape == (8, 50)
+                for k in ("var_g", "var_P", "spearman"):
+                    assert torch.tensor(body[k]).shape == (50,)
+                assert torch.tensor(body["centroid"]).shape == (8,)
+                pngs = ("tgate_relgain_heatmap.png", "tgate_power_heatmap.png",
+                        "tgate_variance.png", "tgate_spearman.png")
+            else:
+                body = js["mix"]
+                assert meta["mode"] == "mix" and meta["K"] == 3 and meta["n_images"] == 6
+                assert torch.tensor(body["usage"]).shape == (50, 3)
+                assert torch.tensor(body["alpha_var"]).shape == (50, 3)
+                assert torch.tensor(body["entropy_patch"]).shape == (50,)
+                assert torch.tensor(body["cosine"]).shape == (3, 3)
+                assert torch.allclose(torch.tensor(body["usage"], dtype=torch.float64).sum(-1),
+                                      torch.ones(50, dtype=torch.float64))
+                assert abs(body["log_k"] - math.log(3)) < 1e-12
+                assert (torch.tensor(body["entropy_usage"]) <= math.log(3) + 1e-9).all()
+                pngs = ("mix_usage.png", "mix_entropy.png", "mix_cosine.png")
+            for k, v in body.items():
+                assert torch.isfinite(torch.tensor(v, dtype=torch.float64)).all(), (tag, k)
+            for png in pngs:
+                assert os.path.getsize(os.path.join(out, png)) > 0, png
+
+        cfg_off, path_off = make("off", {})
+        try:
+            med.main(["--config", path_off, "--checkpoint", "unused.pt", "--out_dir",
+                      os.path.join(tmp, "out_off"), "--device", "cpu"])
+            raise AssertionError("a both-off model was measured")
+        except SystemExit as ex:
+            assert "both off" in str(ex)
+    print("G  measure_embed_cond.main end to end on CPU (tgate; mix K 3 on 6 fake val PNGs): "
+          "embed_diag.json with the expected keys / shapes, finite; every PNG written; both-off refused")
+
+
+if HAVE_TV:
+    check_g()
+else:
+    print("G  SKIPPED: torchvision is not installed here (scripts/evaluate.py imports it); "
+          "F covers every metric function")
 
 print("\nALL CHECKS PASSED")

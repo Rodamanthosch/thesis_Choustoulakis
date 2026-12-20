@@ -110,8 +110,8 @@ def freq_centroid(w):
     """w: proj1 weight (b, C, p, q) -> (b,) energy-weighted mean radial
     frequency of sum_colour |DFT2|, DC excluded from the weight."""
     A = torch.fft.fft2(w.double()).abs().sum(dim=1)                     # (b, p, q)
-    fy = torch.fft.fftfreq(w.shape[-2], dtype=torch.float64)
-    fx = torch.fft.fftfreq(w.shape[-1], dtype=torch.float64)
+    fy = torch.fft.fftfreq(w.shape[-2], dtype=torch.float64, device=w.device)
+    fx = torch.fft.fftfreq(w.shape[-1], dtype=torch.float64, device=w.device)
     r = torch.sqrt(fy[:, None] ** 2 + fx[None, :] ** 2)
     keep = torch.ones_like(r, dtype=torch.bool)
     keep[0, 0] = False                                                   # DC

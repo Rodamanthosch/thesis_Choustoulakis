@@ -324,11 +324,11 @@ print("E  old single-group checkpoint -> load_checkpoint into the grouped AdamW;
 
 # ═══ F. non-finite loss stops before the update ════════════════════════════════
 src = open(os.path.join(REPO_ROOT, "scripts", "run_experiment.py"), encoding="utf-8").read()
-loop = src[src.index("for images, labels in pbar:"):]
+loop = src[src.index("for it, (images, labels) in enumerate(pbar):"):]   # GRAD-ACCUM loop
 i_fwd = loop.index("loss = model(images, labels)")
 i_chk = loop.index("if not math.isfinite(loss_value):")
 i_exit = loop.index("sys.exit(1)")
-i_bwd = loop.index("loss.backward()")
+i_bwd = loop.index(".backward()")       # (loss / accum_iter if accum_iter > 1 else loss).backward()
 i_step = loop.index("optimizer.step()")
 assert i_fwd < i_chk < i_exit < i_bwd < i_step
 assert "loss = model(images, labels)\n                loss.backward()" not in loop

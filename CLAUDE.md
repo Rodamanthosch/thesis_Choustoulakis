@@ -1082,6 +1082,10 @@ model and prove it in a CPU test under `tests/` (see
 `tests/test_incontext_row_cpu.py` check A, which transplants weights from
 `git show HEAD:` and asserts `max|diff| == 0`).
 
+## JiT attention baseline (`model: jit`)
+
+Tiny-IN JiT-S/8 runs on the Spatial no-gate recipe (byte-identical outside `model:` / name / output_dir): `configs/tiny_imagenet/jit-s2-attn.yaml` (adaLN only, 32,728,896 params) and `jit-s2-attn-incontext-m8.yaml` (8 class tokens `y_emb + slot` prepended once at block 4, unrotated by the RoPE, stripped before the head; 32,731,968), notebooks `notebooks/tiny_imagenet/jit-s2-attn-tinyin{,-incontext-m8}.ipynb`, proved by `tests/test_jit_tinyin_cpu.py`.
+
 ## Wiring
 
 `build_model` is duplicated in `scripts/run_experiment.py` and

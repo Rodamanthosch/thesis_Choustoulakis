@@ -605,6 +605,7 @@ A modifier, not an arm (not in `n_arms`), with no guards. Only `t_embedder` chan
 | `jit-s2-spatial-nogate-fno-time` (no-gate + `time_embed: fno`) | 29,553,796 (29,686,116 − 246,528 + 114,208) |
 | `jit-s2-spatial-nogate-fno-time-matched` (+ `fno_init: matched`) | 29,553,796 |
 | `jit-s2-spatial-nogate-offset-class-fno-time` (`spatial_global`: offset-class + `time_embed: fno`, mpdit; at init == fno-time, test G) | 30,733,444 |
+| `jit-s2-spatial-nogate-ca-read-scan-write-m8-w128-fno-time` (register CA A at width 128 + `time_embed: fno`, mpdit; at init == w128 outside `t_embedder`, test H; notebook `…-tinyin-nogate-ca-read-scan-write-m8-w128-fno-time.ipynb`) | 32,529,988 (32,662,308 − 246,528 + 114,208) |
 
 The notebooks `notebooks/tiny_imagenet/jit-s2-spatial-tinyin-nogate-fno-time.ipynb` (RUN `exp_spatial_fnotime`, TAG `spatial-fnotime`) and `…-fno-time-matched.ipynb` (RUN `exp_spatial_fnomatched`, TAG `spatial-fnomatched`) each do three things:
 - runs the CPU test and the GPU check;

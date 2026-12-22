@@ -76,6 +76,19 @@ G.  configs/tiny_imagenet/jit-s2-spatial-nogate-offset-class-fno-time.yaml
       fno_init) refused by this config, and this one refused by theirs; it
       differs from offset-class in time_embed only.
 
+H.  configs/tiny_imagenet/jit-s2-spatial-nogate-ca-read-scan-write-m8-w128-fno-time.yaml
+    (spatial_mamba, register CA read_scan_write at width 128 + time_embed fno,
+    fno_init mpdit):
+  H1. the YAML is the w128 config's plus time_embed: fno (name / output_dir
+      aside, no fno_init key); train == eval build_model, 32,529,988 params
+      (32,662,308 - 246,528 + 114,208); FNO t_embedder, 8 read + 7 write CA
+      modules of width 128, 4 heads, head_dim 32.
+  H2. at init, at the same seed: same RNG after construction as the
+      sinusoidal w128 model, the same keys outside t_embedder.* in the same
+      order (t_embedder.* in its place), every one max|diff| == 0.
+  H3. signatures: the w128 one is refused by this config and this one by the
+      w128 config; they differ in time_embed only.
+
 Run from the repo root:
     PYTHONPATH=. python tests/test_fno_time_cpu.py
 """
@@ -686,5 +699,72 @@ for saved in (sig_oc, legacy_oc, sig_f, legacy_f):
 assert refused(sig_c, cfg_oc) and refused(sig_c, cfg_f)
 print("G4 signatures: offset-class (current / legacy) and fno-time (current / legacy) refused by "
       "this config and vice versa; it differs from offset-class in time_embed only")
+
+
+# ═══ H. register CA read_scan_write w128 + fno-time in one run ═══════════════
+from src.register_attention import RegisterCrossAttention                     # noqa: E402
+
+CA_FNO = "configs/tiny_imagenet/jit-s2-spatial-nogate-ca-read-scan-write-m8-w128-fno-time.yaml"
+W128 = "configs/tiny_imagenet/jit-s2-spatial-nogate-ca-read-scan-write-m8-w128.yaml"
+W128_PARAMS = 32_662_308
+CA_FNO_PARAMS = W128_PARAMS - 246_528 + FNO_PARAMS
+assert CA_FNO_PARAMS == 32_529_988
+
+cfg_h, cfg_w = load_yaml(CA_FNO), load_yaml(W128)
+expect = load_yaml(W128)
+expect["experiment"]["name"] = "jit-s2-spatial-tinyin-nogate-ca-read-scan-write-m8-w128-h4-lpuskip-fno"
+expect["checkpoint"]["output_dir"] = \
+    "experiments/tiny_imagenet/jit-s2-spatial-tinyin-nogate-ca-read-scan-write-m8-w128-h4-lpuskip-fno"
+expect["model"]["time_embed"] = "fno"
+assert cfg_h == expect and "fno_init" not in cfg_h["model"]
+assert cfg_h["experiment"]["seed"] == seed
+
+# H1. both build_models, count, structure
+torch.manual_seed(seed)
+m_w = bm_eval(cfg_w).eval()                       # sinusoidal w128 model
+rng_w = torch.get_rng_state()
+torch.manual_seed(seed)
+m_h = bm_eval(cfg_h).eval()
+rng_h = torch.get_rng_state()
+torch.manual_seed(seed)
+m_ht = bm_train(cfg_h).eval()
+sd_h, sd_ht = m_h.state_dict(), m_ht.state_dict()
+assert list(sd_h) == list(sd_ht) and all(torch.equal(sd_h[k], sd_ht[k]) for k in sd_h)
+del m_ht, sd_ht
+assert n_params(m_h) == CA_FNO_PARAMS, n_params(m_h)
+assert n_params(m_w) == W128_PARAMS, n_params(m_w)
+assert type(m_h).__name__ == "JiTSpatialMamba" and m_h.register_ca_mode == "read_scan_write"
+assert isinstance(m_h.t_embedder, FNOTimestepEmbedder) and m_h.fno_init == "mpdit"
+assert isinstance(m_w.t_embedder, TimestepEmbedder)
+n_r = sum(hasattr(b, "ca_read") for b in m_h.blocks)
+n_w = sum(hasattr(b, "ca_write") for b in m_h.blocks)
+assert (n_r, n_w) == (8, 7), (n_r, n_w)
+cas = [mod for mod in m_h.modules() if isinstance(mod, RegisterCrossAttention)]
+assert len(cas) == 15 and all((c.width, c.heads, c.head_dim) == (128, 4, 32) for c in cas)
+print(f"H1 {os.path.basename(CA_FNO)}: w128 + time_embed fno only; train == eval build_model, "
+      f"{CA_FNO_PARAMS:,} params ({W128_PARAMS:,} - 246,528 + {FNO_PARAMS:,}); FNO t_embedder "
+      "(mpdit), CA 8 read + 7 write, width 128, 4 heads, head_dim 32")
+
+# H2. at init == the sinusoidal w128 model outside t_embedder.*
+sd_w = m_w.state_dict()
+assert torch.equal(rng_w, rng_h), "the FNO build moved the RNG"
+shared_w = [k for k in sd_w if not k.startswith("t_embedder.")]
+shared_h = [k for k in sd_h if not k.startswith("t_embedder.")]
+assert shared_w == shared_h, "keys outside t_embedder.* differ (or are in another order)"
+first = lambda keys: next(i for i, k in enumerate(keys) if k.startswith("t_embedder."))  # noqa: E731
+assert first(list(sd_w)) == first(list(sd_h)), "t_embedder.* moved in the key order"
+assert all(maxdiff(sd_w[k], sd_h[k]) == 0 and sd_w[k].dtype == sd_h[k].dtype for k in shared_w)
+print(f"H2 at init == w128 (sinusoidal) at the same seed: same RNG, {len(shared_w)} keys outside "
+      "t_embedder.* in the same order, every one max|diff| == 0")
+
+# H3. signatures
+sig_h, sig_w = model_signature(cfg_h), model_signature(cfg_w)
+assert set(sig_h) == set(sig_w) and {k for k in sig_h if sig_h[k] != sig_w[k]} == {"time_embed"}
+assert sig_h["time_embed"] == "fno" and sig_w["time_embed"] == "sinusoidal"
+assert check_model_signature({"model_signature": sig_h}, cfg_h) is True
+assert check_model_signature({"model_signature": sig_w}, cfg_w) is True
+assert refused(sig_w, cfg_h) and refused(sig_h, cfg_w)
+print("H3 signatures: w128 refused by this config and vice versa; they differ in time_embed only")
+del m_w, m_h
 
 print("PASS")

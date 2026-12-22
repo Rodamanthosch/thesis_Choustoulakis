@@ -331,6 +331,7 @@ steps (mean 1.19) of a class token, vs 37 / 12.25 for one head token.
 | `in_context_len` | default 0 | number of class tokens; 0 = adaLN-Zero only, byte-for-byte the baseline |
 | `in_context_start`, `in_context_content` | default 0, `class` | block the tokens enter at; only `class` is ported |
 | `in_context_positions` | `null` (default) \| `[[row, col], ...]` | one cell per token, scanned just before it; `null` = head prefix |
+| `state_fusion` | `sasf` (default) \| `none` | SASF as above, byte-for-byte \| no `StateFusion` (no params, `mixer.state_fusion` is `None`, `sasf_dilations` unused): h = the raw scan states, so the mixer is ONE row-major Mamba-1 scan, `y = C·x + D·u`; asserted off with `sasf_can`, needs `sasf_state_kernels: shared`; StateFusion draws no RNG, so every other weight equals the `sasf` model's at the same seed |
 | `expand`, `ffn` | as `vmamba` | |
 
 | Tiny-IN config | params |
@@ -339,6 +340,7 @@ steps (mean 1.19) of a class token, vs 37 / 12.25 for one head token.
 | `jit-s2-spatial-gate` (expand 1, gate, lpu zero) | 31.46M |
 | `jit-s2-spatial-nogate` (expand 1, no gate, lpu zero) | 29.69M |
 | `jit-s2-spatial-nogate-nolpu` (as above, `lpu: none`: LPU ablation vs `jit-s2-vmamba-sasf`) | 29,593,956 |
+| `jit-s2-spatial-nogate-nolpu-nosasf` (nolpu + `state_fusion: none`: one Mamba-1 scan, d_state 1; SASF ablation vs nolpu; notebook `…-tinyin-nogate-nolpu-nosasf.ipynb`, RUN `spatial-nogate-nolpu-nosasf-s{SEED}-b{BATCH_SIZE}`) | 29,469,504 (−12 × 10,371) |
 | `jit-s2-spatial-nogate-dstate16-shared` (no gate, d_state 16, shared kernels, lpu zero) | 29.89M |
 | `jit-s2-spatial-nogate-dstate16-perstate` (no gate, d_state 16, per-state kernels, lpu zero) | 31.76M |
 | `jit-s2-spatial-nogate-dstate4-shared` (no gate, d_state 4, shared kernels, lpu zero, no checkpointing: ≈8.3 GiB activations fits a T4) | 29.73M |
@@ -357,6 +359,14 @@ the mixer with tokens equals a naive float64 transcription, the placement is
 causal, and recomputes the distance figures from the module's scan order;
 `scripts/check_spatial_incontext_cuda.py` is the GPU check (exactness, bf16
 fwd+bwd, it/s and peak memory vs the no-gate run).
+`tests/test_spatial_nosasf_cpu.py` proves `state_fusion: sasf` is bit-identical to
+commit `bd207b6` (pinned; `NOSASF_REFERENCE=<rev>` overrides), that `none` keeps
+every other tensor, key order and the RNG at the same seed, the `none` mixer
+against a naive float64 one-scan Mamba-1 transcription (d_state 1 and 2), the
+guards, both builders on the nolpu / nosasf configs, and that their signatures
+refuse each other. The internals diagnostics (`src/internals_spatial.py`,
+`scripts/measure_internals_spatial.py`) read `mixer.state_fusion` and do not
+support `state_fusion: none`.
 
 ## Auxiliary tokens (`aux_tokens`, `spatial_mamba`; for `vmamba` see the 2-path section)
 

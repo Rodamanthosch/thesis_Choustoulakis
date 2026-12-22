@@ -65,6 +65,9 @@ from src.register_attention import RegisterCrossAttention, validate_ca_shape
 
 LPU_MODES = ("none", "zero", "paper")
 STATE_KERNEL_MODES = ("shared", "per_state")   # SASF kernels at d_state > 1
+# state_fusion: "sasf" (default) fuses the scan states with SASF; "none" builds
+# no StateFusion and reads the raw states (h = x), a plain one-scan Mamba-1.
+STATE_FUSION_MODES = ("sasf", "none")
 SPATIAL_SSM_NORMS = ("none", "dt")             # Jamba's dt_r norm; B/C not ported
 AUX_TOKEN_MODES = ("none", "swap", "noswap")   # SF-Mamba aux tokens (+ no-swap control)
 # Register <-> patch cross-attention (see JiTSpatialMamba): READ = patches read
@@ -227,6 +230,11 @@ class StructureAwareSSM(nn.Module):
     original code path. p_e = H*W scans token e after the last cell (the
     SF-Mamba tail token), and token_conv=True gives the tokens the DWConv's
     centre tap + SiLU instead of skipping it (aux tokens; see JiTSpatialMamba).
+
+    state_fusion="none" drops SASF: no StateFusion is built (no parameters,
+    `self.state_fusion` is None, dilations unused) and h = the raw scan
+    states, so y_t = C_t x_t + D u_t is ONE row-major Mamba-1 scan. Needs
+    state_kernels "shared" and no CAN SASF kernels.
     """
     def __init__(
         self,
@@ -247,9 +255,14 @@ class StructureAwareSSM(nn.Module):
         ssm_norm: str = "none",
         feature_rope: str = "none",   # "none" | "1d" | "2d_axial"  (src/feature_rope.py)
         feature_rope_theta: float = 10000.0,
+        state_fusion: str = "sasf",   # "sasf" | "none" (h = raw scan states)
     ):
         super().__init__()
         assert d_state >= 1, d_state
+        assert state_fusion in STATE_FUSION_MODES, (
+            "Unknown state_fusion=%r (use %s)" % (state_fusion, " | ".join(STATE_FUSION_MODES)))
+        assert state_fusion == "sasf" or state_kernels == "shared", (
+            "state_fusion: none has no SASF kernels; keep sasf_state_kernels: shared")
         assert ssm_norm in SPATIAL_SSM_NORMS, (
             "Unknown ssm_norm=%r for spatial_mamba (use %s; 'bcdt' is not "
             "ported: at d_state 1 an RMSNorm over one B / C value is its sign)"
@@ -318,8 +331,14 @@ class StructureAwareSSM(nn.Module):
         # ── 4. Structure-aware state fusion ──────────────────────────
         # "per_state" at d_state > 1: one kernel set per (channel, state) map,
         # channel index n * d_inner + c (the scan's state-major layout).
+        # "none": not built (StateFusion is ones-init and draws no random
+        # numbers, so every other weight equals the "sasf" model's).
+        self.state_fusion_mode = state_fusion
         n_maps = d_state if (state_kernels == "per_state" and d_state > 1) else 1
-        self.state_fusion = StateFusion(self.d_inner * n_maps, dilations)
+        if state_fusion == "sasf":
+            self.state_fusion = StateFusion(self.d_inner * n_maps, dilations)
+        else:
+            self.state_fusion = None
 
         # ── 5. Output norm (+ gate) + projection ─────────────────────
         self.out_norm = nn.LayerNorm(self.d_inner)
@@ -442,7 +461,11 @@ class StructureAwareSSM(nn.Module):
                 s_extra, states = states[..., :P], states[..., P:].contiguous()
 
             # ── 5. SASF over the 2-D grid of states ──────────────────
-            h = self.state_fusion(states.view(B, d_inner, H, W), dk_sasf).reshape(B, d_inner, HW)
+            if self.state_fusion is None:   # state_fusion "none": raw states
+                assert dk_sasf is None, "state_fusion: none has no SASF to condition"
+                h = states
+            else:
+                h = self.state_fusion(states.view(B, d_inner, H, W), dk_sasf).reshape(B, d_inner, HW)
             if P:
                 h = torch.cat([s_extra, h], dim=-1)             # (B, d_inner, P + HW)
 
@@ -471,7 +494,9 @@ class StructureAwareSSM(nn.Module):
                 states = states[..., P:].contiguous()
 
             # ── 5'. SASF on every state map ──────────────────────────
-            if self.state_kernels == "per_state":
+            if self.state_fusion is None:   # state_fusion "none": raw states
+                h = states
+            elif self.state_kernels == "per_state":
                 h = self.state_fusion(states.view(B, N * d_inner, H, W))
             else:   # "shared": the channel's kernels on each of its N maps
                 h = self.state_fusion(states.reshape(B * N, d_inner, H, W))
@@ -594,7 +619,7 @@ class JiTSpatialBlock(nn.Module):
                  attn_drop=0.0, proj_drop=0.0, ffn="swiglu", ssm_norm="none",
                  feature_rope="none", feature_rope_theta=10000.0,
                  register_path=False, register_ca="none", is_last=False,
-                 register_ca_width=256, register_ca_heads=4):
+                 register_ca_width=256, register_ca_heads=4, state_fusion="sasf"):
         super().__init__()
         # num_heads kept for signature parity with attention baseline; unused.
         self.norm1 = RMSNorm(hidden_size, eps=1e-6)
@@ -604,6 +629,7 @@ class JiTSpatialBlock(nn.Module):
             in_context_positions=in_context_positions, token_conv=token_conv,
             proj_drop=proj_drop, ssm_norm=ssm_norm,
             feature_rope=feature_rope, feature_rope_theta=feature_rope_theta,
+            state_fusion=state_fusion,
         )
         self.norm2 = RMSNorm(hidden_size, eps=1e-6)
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
@@ -822,6 +848,13 @@ class JiTSpatialMamba(nn.Module):
     plain embedder exactly; the new embedder is swapped in under fork_rng after
     the init (W_r from a private generator), so every shared weight and the RNG
     state after construction equal the flags-off model's at the same seed.
+
+    State fusion (state_fusion): "sasf" is the Structure-aware SSM; "none"
+    builds no StateFusion in any block (no parameters, sasf_dilations unused)
+    and reads the raw scan states, h = x, so each mixer is ONE row-major
+    Mamba-1 scan, y = C x + D u. StateFusion is ones-init and draws no random
+    numbers, so every other weight equals the "sasf" model's at the same seed.
+    Asserted off with sasf_can; sasf_state_kernels must stay "shared".
     """
     def __init__(
         self,
@@ -904,8 +937,19 @@ class JiTSpatialMamba(nn.Module):
         # byte-for-byte
         embed_tgate: bool = False,
         embed_mix_k: int = 0,
+        # State fusion: "sasf" -> the Structure-aware SSM above, byte-for-byte |
+        # "none" -> no SASF (no parameters; h = the raw scan states): one
+        # row-major Mamba-1 scan. sasf_dilations is then unused.
+        state_fusion: str = "sasf",
     ):
         super().__init__()
+        assert state_fusion in STATE_FUSION_MODES, (
+            "Unknown state_fusion=%r (use %s)" % (state_fusion, " | ".join(STATE_FUSION_MODES)))
+        if state_fusion == "none":
+            assert not sasf_can, "sasf_can conditions SASF kernels; state_fusion: none has none"
+            assert sasf_state_kernels == "shared", (
+                "state_fusion: none has no SASF kernels; keep sasf_state_kernels: shared")
+        self.state_fusion = state_fusion
         assert isinstance(embed_tgate, bool), (
             "embed_tgate must be true or false; got %r" % (embed_tgate,))
         assert isinstance(embed_mix_k, int) and not isinstance(embed_mix_k, bool) \
@@ -1081,6 +1125,7 @@ class JiTSpatialMamba(nn.Module):
                 proj_drop=proj_drop if (lo <= i < hi) else 0.0,
                 ffn=ffn, ssm_norm=ssm_norm,
                 feature_rope=feature_rope, feature_rope_theta=feature_rope_theta,
+                state_fusion=state_fusion,
                 **({} if not register_path or i < in_context_start else dict(
                     register_path=True, register_ca=register_ca_mode,
                     is_last=i == depth - 1, register_ca_width=register_ca_width,

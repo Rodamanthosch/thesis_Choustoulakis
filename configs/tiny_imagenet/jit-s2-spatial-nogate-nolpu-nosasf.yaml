@@ -1,0 +1,76 @@
+# ============================================================
+# JiT-S2-Spatial-Mamba on Tiny-ImageNet 64x64 -- NO GATE, NO LPU, NO SASF
+# ------------------------------------------------------------
+# jit-s2-spatial-nogate-nolpu.yaml (FID 96.48) with the structure-aware state
+# fusion removed (state_fusion: none); everything else identical. The mixer
+# is then ONE row-major Mamba-1 scan at d_state 1:
+#   h_t = exp(dt_t A) h_{t-1} + dt_t B_t u_t,   y_t = C_t h_t + D u_t
+# (in_proj -> DWConv3x3 + SiLU -> scan -> LayerNorm -> out_proj, no gate).
+# Against nolpu it measures what SASF adds on top of a single scan.
+# adaLN-Zero baseline conditioning only (no in-context / state-init / SSC).
+#
+#   mixer per block (D=384): 319,872  (SASF 10,371 per block removed)
+#   model: 29.47M params (29,469,504 = 29,593,956 - 12 x 10,371)
+# ============================================================
+
+experiment:
+  name: jit-s2-spatial-tinyin-nogate-nolpu-nosasf
+  model: spatial_mamba
+  dataset: imagenet
+  data_dir: ./data/tiny-imagenet-200
+  seed: 42
+
+model:
+  input_size: 64
+  patch_size: 8
+  in_channels: 3
+  hidden_size: 384
+  depth: 12
+  num_heads: 6
+  mlp_ratio: 4.0                    # FFN width: h = int(mlp_ratio * D * 2/3) = 1024
+  bottleneck_dim: 128
+  num_classes: 200
+  attn_drop: 0.0
+  proj_drop: 0.0
+  d_state: 1                        # Spatial-Mamba (and VMamba-T) setting; required
+  d_conv: 3
+  expand: 1                         # param-matched to VMamba-T (paper uses 2)
+  gate: false                       # true: LN(y)*SiLU(z) (paper Fig. 4) | false: no z branch
+  sasf_dilations: [1, 2, 3]         # unused: state_fusion none
+  lpu: none                         # Local Perception Units before mixer & FFN: none | zero | paper
+  state_fusion: none                # sasf (default) | none: h = raw scan states, no SASF params
+  # -- FFN variant (orthogonal to the arms) --
+  ffn: swiglu                  # swiglu | convglu | glumbconv
+
+training:
+  epochs: 100
+  batch_size: 128
+  warmup_epochs: 5
+  blr: 5.0e-5
+  optimizer: adamw
+  betas: [0.9, 0.95]
+  weight_decay: 0.0
+  ema_decay1: 0.9999
+  ema_decay2: 0.9996
+  amp: true
+
+diffusion:
+  P_mean: -0.8
+  P_std: 0.8
+  t_eps: 0.05
+  noise_scale: 1.0
+
+cfg:
+  label_drop_prob: 0.1
+  cfg_scale: 2.5
+  cfg_interval: [0.1, 1.0]
+
+sampling:
+  method: heun
+  steps: 50
+
+checkpoint:
+  save_last_freq: 5
+  save_archive_freq: 25
+  resume_from: null
+  output_dir: experiments/tiny_imagenet/jit-s2-spatial-nogate-nolpu-nosasf

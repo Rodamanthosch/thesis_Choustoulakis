@@ -160,6 +160,7 @@ def build_model(cfg):
             fno_init=m.get("fno_init", "mpdit"),
             embed_tgate=m.get("embed_tgate", False),
             embed_mix_k=m.get("embed_mix_k", 0),
+            state_fusion=m.get("state_fusion", "sasf"),
         )
     elif arch == "vmamba2":
         from src.models.vmamba2 import JiTVMamba2

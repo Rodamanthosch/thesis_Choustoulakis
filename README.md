@@ -333,6 +333,8 @@ Register cross-attention on Spatial-Mamba (8 registers) has width-128 runs of al
 
 The attention baseline on the same recipe (JiT-S/8, `model: jit`): `jit-s2-attn.yaml` (adaLN only, 32,728,896 params) and `jit-s2-attn-incontext-m8.yaml` (+ 8 in-context class tokens from block 4, 32,731,968), with notebooks `jit-s2-attn-tinyin.ipynb` and `jit-s2-attn-tinyin-incontext-m8.ipynb`.
 
+Spatial-Mamba without SASF (`state_fusion: none`, `jit-s2-spatial-nogate-nolpu-nosasf.yaml`, notebook `jit-s2-spatial-tinyin-nogate-nolpu-nosasf.ipynb`) is a single row-major Mamba-1 scan at d_state 1 with no gate and no LPU: 29,469,504 params, the no-LPU run (FID 96.48) minus its SASF only.
+
 ### CIFAR-10 (single GPU, ~4h per 100 epochs on T4)
 
 ```bash
